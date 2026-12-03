@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material3.AssistChip
@@ -79,6 +80,9 @@ fun StoriesScreen(
     val folderItems by viewModel.folderItems.collectAsStateWithLifecycle()
     val backupMissing by viewModel.backupMissing.collectAsStateWithLifecycle()
     val selection by viewModel.selection.collectAsStateWithLifecycle()
+    val sites by viewModel.sites.collectAsStateWithLifecycle()
+    // Öffnen merkt sich die Geschichte, damit die Liste beim Zurückkommen auf ihrer Seite steht.
+    val open: (String) -> Unit = { id -> viewModel.opened(id); onOpen(id) }
     var mergeName by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -98,14 +102,34 @@ fun StoriesScreen(
     val items = paged.items
     val stripShown = resume.isNotEmpty() && paged.page == 0
 
-    // Beim ersten Anzeigen zur zuletzt geöffneten Geschichte springen, danach bei jedem Seitenwechsel nach oben.
-    LaunchedEffect(paged.page, paged.loaded) {
-        if (!paged.loaded) return@LaunchedEffect
-        if (!firstShown) {
-            firstShown = true
-            val idx = items.indexOfFirst { it is ListItem.Single && it.row.uuid == lastOpened || it is ListItem.SeriesGroup && it.parts.any { p -> p.uuid == lastOpened } }
-            if (idx > 0) listState.scrollToItem(idx + if (stripShown) 1 else 0)
-        } else {
+    // Beim Anzeigen (auch beim Zurückkommen aus einer Geschichte) zur gemerkten Geschichte springen – notfalls auf
+    // eine andere Seite, wenn sie sich verschoben hat. Ein Seitenwechsel von Hand beginnt oben.
+    var scrollKey by remember { mutableStateOf<String?>(null) }
+    var shownPage by remember { mutableStateOf(-1) }
+    LaunchedEffect(paged.loaded) {
+        if (!paged.loaded || firstShown) return@LaunchedEffect
+        firstShown = true
+        scrollKey = viewModel.revealPending()
+            ?: items.firstOrNull { it is ListItem.Single && it.row.uuid == lastOpened || it is ListItem.SeriesGroup && it.parts.any { p -> p.uuid == lastOpened } }?.key
+        shownPage = paged.page
+    }
+    LaunchedEffect(paged.page, paged.items, scrollKey) {
+        if (!paged.loaded || !firstShown) return@LaunchedEffect
+        val key = scrollKey
+        if (key != null) {
+            val idx = items.indexOfFirst { it.key == key }
+            if (idx >= 0) {
+                listState.scrollToItem(idx + if (stripShown) 1 else 0)
+                scrollKey = null
+                shownPage = paged.page
+            } else if (shownPage != paged.page) {
+                // Gemerkte Geschichte ist nicht (mehr) da: normal oben beginnen.
+                scrollKey = null
+                shownPage = paged.page
+                listState.scrollToItem(0)
+            }
+        } else if (shownPage != paged.page) {
+            shownPage = paged.page
             listState.scrollToItem(0)
         }
     }
@@ -177,9 +201,15 @@ fun StoriesScreen(
                     onValueChange = { q -> viewModel.update { it.copy(query = q) } },
                     label = { Text("Suchen in Titel, Autor und Quelle") },
                     singleLine = true,
+                    trailingIcon = {
+                        if (filter.query.isNotEmpty()) TextButton(onClick = { viewModel.update { it.copy(query = "") } }) { Text("✕") }
+                    },
                     modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
                 )
-                val activeFilters = listOf(filter.favoritesOnly, filter.continueOnly, filter.partsMissingOnly, filter.maxWords != null, filter.readState != ReadState.ALL).count { it }
+                val activeFilters = listOf(
+                    filter.favoritesOnly, filter.continueOnly, filter.partsMissingOnly, filter.maxWords != null, filter.readState != ReadState.ALL,
+                    filter.kind != StoryKind.ALL, filter.site != null,
+                ).count { it }
                 Row(
                     Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -196,6 +226,17 @@ fun StoriesScreen(
                     OutlinedButton(onClick = { showView = true }) { Text("Ansicht: ${filter.view.label}") }
                     if (activeFilters > 0) Button(onClick = { showFilter = true }) { Text("Filter ($activeFilters)") }
                     else OutlinedButton(onClick = { showFilter = true }) { Text("Filter") }
+                }
+                // Aktive Einschränkungen sichtbar machen; ✕ hebt sie auf.
+                if (filter.site != null || filter.kind != StoryKind.ALL) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()).padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        filter.site?.let { site ->
+                            FilterChip(selected = true, onClick = { viewModel.update { it.copy(site = null) } }, label = { Text("Seite: ${StorySites.label(site)}  ✕") })
+                        }
+                        if (filter.kind != StoryKind.ALL) {
+                            FilterChip(selected = true, onClick = { viewModel.update { it.copy(kind = StoryKind.ALL) } }, label = { Text("${filter.kind.label}  ✕") })
+                        }
+                    }
                 }
                 if (filter.maxWords != null && selection == null) {
                     // Kurze Geschichten aufräumen: gefilterte Liste direkt löschen können.
@@ -258,12 +299,12 @@ fun StoriesScreen(
                 }
                 LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
                     if (stripShown) {
-                        item(key = "resume") { ResumeStrip(resume, onOpen) }
+                        item(key = "resume") { ResumeStrip(resume, open) }
                     }
                     items(items, key = { it.key }) { item ->
                         when (item) {
                             is ListItem.Header -> Text(
-                                (if (item.expanded) "▾ " else "▸ ") + categoryLabel(item.category) + " (${item.count})",
+                                (if (item.expanded) "▾ " else "▸ ") + item.label + " (${item.count})",
                                 style = MaterialTheme.typography.titleMedium,
                                 modifier = Modifier.fillMaxWidth().clickable { viewModel.toggleExpanded(item.key) }.padding(vertical = 10.dp),
                             )
@@ -272,17 +313,17 @@ fun StoriesScreen(
                                 item,
                                 highlight = item.parts.any { it.uuid == lastOpened } || selection?.let { sel -> item.parts.all { it.uuid in sel } } == true,
                                 onToggle = { if (selection != null) viewModel.toggleSelected(item.parts.map { it.uuid }) else viewModel.toggleExpanded(item.key) },
-                                onResume = { onOpen(item.resumePart.uuid) },
+                                onResume = { open(item.resumePart.uuid) },
                                 onFolder = { pickFor = item.parts.map { it.uuid } },
                                 onEdit = { onEditSeries(item.uuid) },
                                 onLongPress = { if (selection == null) viewModel.startSelection(item.parts.map { it.uuid }) },
                             )
                             is ListItem.Single -> StoryCard(
-                                item.row, item.indent, item.partNo, item.seriesName,
+                                item.row, item.indent, item.partNo, item.seriesName, item.seriesInfo,
                                 highlight = item.row.uuid == lastOpened,
                                 selectedIndex = selection?.indexOf(item.row.uuid)?.takeIf { it >= 0 }?.plus(1),
                                 selecting = selection != null,
-                                onOpen = { if (selection != null) viewModel.toggleSelected(listOf(item.row.uuid)) else onOpen(item.row.uuid) },
+                                onOpen = { if (selection != null) viewModel.toggleSelected(listOf(item.row.uuid)) else open(item.row.uuid) },
                                 onCategory = { viewModel.setCategory(item.row, it) },
                                 onPartsMissing = { viewModel.togglePartsMissing(item.row) },
                                 onRate = { viewModel.setRating(item.row, it) },
@@ -300,7 +341,7 @@ fun StoriesScreen(
                 }
             }
         }
-        if (!filter.trash && filter.sort == StorySort.TITLE && filter.view == StoryView.LIST && paged.pageCount > 1) {
+        if (!filter.trash && (filter.sort == StorySort.TITLE || filter.sort == StorySort.TITLE_DESC) && filter.view == StoryView.LIST && paged.pageCount > 1) {
             LetterBar(paged.letterPages, viewModel::setPage, Modifier.align(Alignment.CenterEnd))
         }
     }
@@ -325,7 +366,7 @@ fun StoriesScreen(
         }
     }
     if (showView) StoryViewDialog(filter, onDismiss = { showView = false }) { f -> viewModel.update { f } }
-    if (showFilter) StoryFilterDialog(filter, onDismiss = { showFilter = false }) { f -> viewModel.update { f } }
+    if (showFilter) StoryFilterDialog(filter, sites, onDismiss = { showFilter = false }) { f -> viewModel.update { f } }
     newFolder?.let { name ->
         NameDialog("Neuer Ordner", name, onDismiss = { newFolder = null }) { viewModel.createFolder(it, filter.folder?.takeIf { f -> f != NO_FOLDER }); newFolder = null }
     }
@@ -419,7 +460,10 @@ private fun SeriesCard(
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                PartBadge("📚 Serie · ${item.parts.size} Teile")
+                PartBadge(
+                    if (item.parts.size < item.totalParts) "📚 Serie · ${item.parts.size} von ${item.totalParts} Teilen passen"
+                    else "📚 Serie · ${item.parts.size} Teile",
+                )
                 Text(if (item.expanded) "▾" else "▸", style = MaterialTheme.typography.titleMedium)
             }
             Text(
@@ -454,6 +498,7 @@ private fun StoryCard(
     indent: Int,
     partNo: Int?,
     seriesName: String?,
+    seriesInfo: String?,
     highlight: Boolean,
     selectedIndex: Int?,
     selecting: Boolean,
@@ -493,6 +538,8 @@ private fun StoryCard(
                     if (rest.isNotEmpty() || missing.isNotEmpty()) Text(rest + missing, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 }
             } else {
+                // Gehört zu einer Serie, steht aber allein da (z. B. als Suchtreffer): deutlich kennzeichnen.
+                seriesInfo?.let { PartBadge(it) }
                 Text(prefix + row.title + missing, style = MaterialTheme.typography.titleMedium)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -702,12 +749,16 @@ private fun StoryViewDialog(filter: StoryFilter, onDismiss: () -> Unit, onChange
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Darstellung", style = MaterialTheme.typography.labelLarge)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (v in StoryView.entries) FilterChip(selected = filter.view == v, onClick = { onChange(filter.copy(view = v)) }, label = { Text(v.label) })
                 }
                 Text("Sortierung", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for (o in StorySort.entries) FilterChip(selected = filter.sort == o, onClick = { onChange(filter.copy(sort = o)) }, label = { Text(o.label) })
+                }
+                Text("Serien (Kapitel-Stapel)", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (o in SeriesPlacement.entries) FilterChip(selected = filter.placement == o, onClick = { onChange(filter.copy(placement = o)) }, label = { Text(o.label) })
                 }
             }
         },
@@ -716,17 +767,19 @@ private fun StoryViewDialog(filter: StoryFilter, onDismiss: () -> Unit, onChange
 
 /** Filter: Favoriten, Weiterschreiben, Lesestand; "Zurücksetzen" löscht alle drei. */
 @Composable
-private fun StoryFilterDialog(filter: StoryFilter, onDismiss: () -> Unit, onChange: (StoryFilter) -> Unit) {
+private fun StoryFilterDialog(filter: StoryFilter, sites: List<Pair<String, Int>>, onDismiss: () -> Unit, onChange: (StoryFilter) -> Unit) {
     androidx.compose.material3.AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = androidx.compose.material3.MaterialTheme.colorScheme.surfaceContainerHigh,
         confirmButton = { TextButton(onClick = onDismiss) { Text("Fertig") } },
         dismissButton = {
-            TextButton(onClick = { onChange(filter.copy(favoritesOnly = false, continueOnly = false, readState = ReadState.ALL)) }) { Text("Zurücksetzen") }
+            TextButton(onClick = {
+                onChange(filter.copy(favoritesOnly = false, continueOnly = false, partsMissingOnly = false, maxWords = null, readState = ReadState.ALL, kind = StoryKind.ALL, site = null))
+            }) { Text("Zurücksetzen") }
         },
         title = { Text("Filter") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = filter.favoritesOnly, onClick = { onChange(filter.copy(favoritesOnly = !filter.favoritesOnly)) }, label = { Text("♥ Favoriten") })
                     FilterChip(selected = filter.continueOnly, onClick = { onChange(filter.copy(continueOnly = !filter.continueOnly)) }, label = { Text("✏ Weiterschreiben") })
@@ -743,6 +796,23 @@ private fun StoryFilterDialog(filter: StoryFilter, onDismiss: () -> Unit, onChan
                         FilterChip(selected = filter.readState == r, onClick = { onChange(filter.copy(readState = r)) }, label = { Text(r.label) })
                     }
                 }
+                Text("Einsortiert", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for (k in StoryKind.entries) {
+                        FilterChip(selected = filter.kind == k, onClick = { onChange(filter.copy(kind = k)) }, label = { Text(k.label) })
+                    }
+                }
+                Text("Seite", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 8.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = filter.site == null, onClick = { onChange(filter.copy(site = null)) }, label = { Text("Alle") })
+                    for ((site, n) in sites) {
+                        FilterChip(
+                            selected = filter.site == site,
+                            onClick = { onChange(filter.copy(site = if (filter.site == site) null else site)) },
+                            label = { Text("${StorySites.label(site)} ($n)") },
+                        )
+                    }
+                }
             }
         },
     )
@@ -754,4 +824,4 @@ internal const val SHORT_STORY_WORDS = 200
 /** Schränkt irgendetwas die Liste ein? Dann löscht „Angezeigte löschen“ nur diese, sonst alle. */
 internal fun filterActive(f: StoryFilter): Boolean =
     f.query.isNotBlank() || f.category != null || f.favoritesOnly || f.continueOnly || f.partsMissingOnly || f.maxWords != null ||
-        f.readState != ReadState.ALL || f.folder != null || f.view == StoryView.FOLDERS
+        f.readState != ReadState.ALL || f.folder != null || f.view == StoryView.FOLDERS || f.kind != StoryKind.ALL || f.site != null

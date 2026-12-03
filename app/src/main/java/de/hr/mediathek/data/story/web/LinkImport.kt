@@ -148,16 +148,19 @@ class LinkImportExecutor @Inject constructor(
         val start = store.state.value
         if (links.isEmpty() || start.done >= links.size) return@withContext JobOutcome.Completed("Link-Liste: nichts zu tun")
         store.update { it.copy(running = true, message = null, total = links.size) }
+        // Einmal alle bekannten Links lesen: Schon vorhandene werden ohne Abruf und ohne Pause übersprungen.
+        known = KnownLinks.of(dao.allSourceUrls(withPurged = false))
         try {
             for (index in start.done until links.size) {
                 ctx.checkpoint()
                 val raw = links[index]
                 store.update { it.copy(current = raw) }
                 ctx.report("Geschichten werden geholt: ${index + 1} von ${links.size}", (index + 1f) / links.size)
+                val skippedBefore = store.state.value.skipped
                 val outcome = processOne(raw, ctx)
                 if (outcome != null) return@withContext outcome
                 store.update { it.copy(done = index + 1) }
-                delay(PAUSE_MS)
+                if (store.state.value.skipped == skippedBefore) delay(PAUSE_MS)
             }
             val s = store.state.value
             store.update { it.copy(current = "", running = false) }
@@ -176,7 +179,7 @@ class LinkImportExecutor @Inject constructor(
             fail(raw, e.message ?: "ungültiger Link")
             return null
         }
-        if (dao.countBySourceUrl(url) > 0 || dao.countBySourceUrl(ThreadBuilder.forumFirstPage(url)) > 0) {
+        if (known.contains(url) || dao.countBySourceUrl(url) > 0 || dao.countBySourceUrl(ThreadBuilder.forumFirstPage(url)) > 0) {
             store.update { it.copy(skipped = it.skipped + 1) }
             return null
         }
@@ -202,6 +205,7 @@ class LinkImportExecutor @Inject constructor(
             if (short == 0) fail(raw, "Kein Text erkannt")
             return null
         }
+        known.add(thread.url)
         val stories = WebStories.parsed(thread, thread.title, state.category, chosen.map { it to it.dateMillis }, System.currentTimeMillis())
         val items = stories.map { s -> ImportItem(s.title) { ParseResult.Ok(s) } }
         val report = StoryImporter(importStore).run(ImportSource(thread.host, items.size, items.asSequence()))
@@ -227,6 +231,8 @@ class LinkImportExecutor @Inject constructor(
         }
         return null
     }
+
+    private var known = KnownLinks(emptyList())
 
     private fun fail(url: String, reason: String) = store.update { it.copy(failed = it.failed + FailedLink(url, reason)) }
 

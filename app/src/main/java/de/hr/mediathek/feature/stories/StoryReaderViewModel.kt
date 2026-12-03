@@ -247,9 +247,9 @@ class StoryReaderViewModel @Inject constructor(
     }
 
     /** Läuft im App-Bereich weiter, damit die letzte Position auch beim Verlassen des Lesers gespeichert wird. */
-    fun saveProgress(paragraph: Int, offset: Int) {
-        val count = _state.value.paragraphs.size
-        AppScope.launch { repository.saveReading(uuid, paragraph, offset, count) }
+    fun saveProgress(paragraph: Int, offset: Int, fraction: Float) {
+        if (!_state.value.loaded) return
+        AppScope.launch { repository.saveReading(uuid, paragraph, offset, fraction) }
     }
 
     // Nur das eine Feld schreiben: Ein Zurückschreiben der ganzen Geschichte würde den inzwischen

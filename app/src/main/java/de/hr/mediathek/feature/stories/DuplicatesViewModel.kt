@@ -21,7 +21,18 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
-data class DupGroupUi(val kind: DupKind, val similarity: Float, val members: List<StoryRow>, val keep: String)
+/**
+ * [container]: bei Sammelfassungen die Geschichte, in der die übrigen stecken.
+ * [series]: je Geschichte „📚 Serienname · Teil 2 von 5“, falls sie schon einsortiert ist.
+ */
+data class DupGroupUi(
+    val kind: DupKind,
+    val similarity: Float,
+    val members: List<StoryRow>,
+    val keep: String,
+    val container: String? = null,
+    val series: Map<String, String> = emptyMap(),
+)
 
 /** Zeile der Gegenüberstellung: ein Absatz oder ein zusammengefasster Block gleicher Absätze. */
 data class DiffRow(val kind: DiffKind, val text: String, val collapsed: Int = 0)
@@ -32,6 +43,8 @@ data class DupUi(
     val total: Int = 0,
     val scanned: Boolean = false,
     val groups: List<DupGroupUi> = emptyList(),
+    /** Anzeige-Filter: null = alle Arten. */
+    val kindFilter: DupKind? = null,
     val compareGroup: DupGroupUi? = null,
     val compareA: Int = 0,
     val compareB: Int = 1,
@@ -55,9 +68,17 @@ class DuplicatesViewModel @Inject constructor(
         _state.value = DupUi(scanning = true)
         job = viewModelScope.launch {
             try {
-                val rows = repository.observeActive().first().associateBy { it.uuid }
+                val active = repository.observeActive().first()
+                val rows = active.associateBy { it.uuid }
+                val names = repository.observeSeriesRows().first().associate { it.uuid to it.name }
+                val parts = active.filter { it.seriesUuid != null }.groupBy { it.seriesUuid!! }
+                    .mapValues { (_, v) -> v.sortedWith(compareBy<StoryRow>({ it.seriesOrder ?: 1_000_000 }, { it.createdAt })) }
+                val series = active.filter { it.seriesUuid != null }.associate { r ->
+                    val all = parts[r.seriesUuid].orEmpty()
+                    r.uuid to "📚 ${names[r.seriesUuid] ?: "Serie"} · Teil ${all.indexOfFirst { it.uuid == r.uuid } + 1} von ${all.size}"
+                }
                 val groups = organizer.scanDuplicates { d, t -> _state.update { it.copy(done = d, total = t) } }
-                val ui = groups.mapNotNull { g -> toUi(g, rows) }
+                val ui = groups.mapNotNull { g -> toUi(g, rows, series) }
                 _state.value = DupUi(scanned = true, groups = ui)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -67,12 +88,20 @@ class DuplicatesViewModel @Inject constructor(
         }
     }
 
-    private fun toUi(g: DupGroup, rows: Map<String, StoryRow>): DupGroupUi? {
+    private fun toUi(g: DupGroup, rows: Map<String, StoryRow>, series: Map<String, String>): DupGroupUi? {
         val members = g.members.mapNotNull { rows[it] }
         if (members.size < 2) return null
+        val info = members.mapNotNull { m -> series[m.uuid]?.let { m.uuid to it } }.toMap()
+        if (g.kind == DupKind.CONTAINED && g.container != null && rows[g.container] != null) {
+            // Sammelfassung zuerst, dann die Kapitel. Vorschlag: Sind die Kapitel schon einsortiert, fliegt die Sammelfassung.
+            val container = rows.getValue(g.container)
+            val chapters = members.filter { it.uuid != g.container }
+            val keep = if (chapters.any { it.seriesUuid != null }) chapters.first().uuid else container.uuid
+            return DupGroupUi(g.kind, g.similarity, listOf(container) + chapters, keep, g.container, info)
+        }
         // Vorschlag: die längste Fassung, bei Gleichstand die besser bewertete.
         val keep = members.sortedWith(compareByDescending<StoryRow> { it.wordCount }.thenByDescending { it.rating }.thenByDescending { it.favorite }).first().uuid
-        return DupGroupUi(g.kind, g.similarity, members.sortedBy { it.createdAt }, keep)
+        return DupGroupUi(g.kind, g.similarity, members.sortedBy { it.createdAt }, keep, series = info)
     }
 
     fun setKeep(group: DupGroupUi, uuid: String) = replace(group) { it.copy(keep = uuid) }
@@ -83,6 +112,22 @@ class DuplicatesViewModel @Inject constructor(
     fun merge(group: DupGroupUi) = viewModelScope.launch {
         organizer.merge(group.keep, group.members.map { it.uuid }.filter { it != group.keep })
         _state.update { s -> s.copy(groups = s.groups.filter { it !== group }, message = "Zusammengeführt: „${group.members.first { m -> m.uuid == group.keep }.title}“ bleibt, ${group.members.size - 1} im Papierkorb.") }
+    }
+
+    fun setKindFilter(kind: DupKind?) = _state.update { it.copy(kindFilter = kind) }
+
+    /** Sammelfassung: nur die Sammelfassung in den Papierkorb, die einzelnen Kapitel bleiben. */
+    fun dropContainer(group: DupGroupUi) = viewModelScope.launch {
+        val c = group.container ?: return@launch
+        repository.delete(c)
+        _state.update { s -> s.copy(groups = s.groups.filter { it !== group }, message = "Sammelfassung „${group.members.first { it.uuid == c }.title}“ im Papierkorb, Kapitel bleiben.") }
+    }
+
+    /** Sammelfassung: die Sammelfassung bleibt, die einzelnen Kapitel kommen in den Papierkorb (Bewertung usw. wird übernommen). */
+    fun dropChapters(group: DupGroupUi) = viewModelScope.launch {
+        val c = group.container ?: return@launch
+        organizer.merge(c, group.members.map { it.uuid }.filter { it != c })
+        _state.update { s -> s.copy(groups = s.groups.filter { it !== group }, message = "${group.members.size - 1} Kapitel im Papierkorb, die Sammelfassung bleibt.") }
     }
 
     fun ignore(group: DupGroupUi) = viewModelScope.launch {

@@ -805,6 +805,10 @@ data class StoryRow(
     val wordCount: Int,
     /** „Teile fehlen noch“. */
     val partsMissing: Boolean = false,
+    /** Herkunft (Link), für Sortierung und Filter nach Seite. */
+    val sourceUrl: String? = null,
+    /** Erscheinungsdatum laut Quelle (falls bekannt). */
+    val publishedAt: Long? = null,
 )
 
 data class SeriesRow(val uuid: String, val name: String)
@@ -827,13 +831,13 @@ data class RecentStory(val uuid: String, val title: String)
 @Dao
 interface StoryDao {
     @Query(
-        "SELECT uuid, title, category, rating, favorite, continueFlag, partsMissing, sourceText, createdAt, updatedAt, deletedAt, seriesUuid, seriesOrder, author, lastReadAt, readProgress, wordCount " +
+        "SELECT uuid, title, category, rating, favorite, continueFlag, partsMissing, sourceText, createdAt, updatedAt, deletedAt, seriesUuid, seriesOrder, author, lastReadAt, readProgress, wordCount, sourceUrl, publishedAt " +
             "FROM story WHERE deletedAt IS NULL",
     )
     fun observeActive(): Flow<List<StoryRow>>
 
     @Query(
-        "SELECT uuid, title, category, rating, favorite, continueFlag, partsMissing, sourceText, createdAt, updatedAt, deletedAt, seriesUuid, seriesOrder, author, lastReadAt, readProgress, wordCount " +
+        "SELECT uuid, title, category, rating, favorite, continueFlag, partsMissing, sourceText, createdAt, updatedAt, deletedAt, seriesUuid, seriesOrder, author, lastReadAt, readProgress, wordCount, sourceUrl, publishedAt " +
             "FROM story WHERE deletedAt IS NOT NULL AND (status IS NULL OR status != 'purged') ORDER BY deletedAt DESC",
     )
     fun observeDeleted(): Flow<List<StoryRow>>
@@ -965,6 +969,13 @@ interface StoryDao {
     suspend fun getBySlug(slug: String): StoryEntity?
 
     /** Web-Import: Wie viele Geschichten (auch im Papierkorb) stammen schon von diesem Link? */
+    /** Alle Herkunfts-Links (auch Papierkorb); mit [withPurged] auch endgültig gelöschte (Grabsteine). */
+    @Query(
+        "SELECT sourceUrl FROM story WHERE sourceUrl IS NOT NULL AND sourceUrl != '' " +
+            "UNION ALL SELECT substr(sourceText, 13) FROM story WHERE :withPurged = 1 AND status = 'purged' AND sourceText LIKE 'purged-link:%'",
+    )
+    suspend fun allSourceUrls(withPurged: Boolean): List<String>
+
     @Query("SELECT COUNT(*) FROM story WHERE sourceUrl = :url AND (status IS NULL OR status != 'purged')")
     suspend fun countBySourceUrl(url: String): Int
 
@@ -1071,7 +1082,10 @@ interface StoryDao {
     }
 
     @Query(
-        "UPDATE story SET title = '', sourceText = NULL, sourceUrl = NULL, author = NULL, slug = NULL, importHash = NULL, " +
+        // Der Link bleibt als „purged-link:…“ in sourceText erhalten (SQLite rechnet mit den alten Werten), damit der
+        // Link-Sammler endgültig gelöschte Geschichten auf Wunsch nicht erneut holt. Angezeigt wird das nirgends.
+        "UPDATE story SET title = '', sourceText = CASE WHEN sourceUrl IS NOT NULL AND sourceUrl != '' THEN 'purged-link:' || sourceUrl ELSE NULL END, " +
+            "sourceUrl = NULL, author = NULL, slug = NULL, importHash = NULL, " +
             "textHash = NULL, status = 'purged', deletedAt = COALESCE(deletedAt, :now), updatedAt = :now, userUpdatedAt = :now WHERE uuid = :uuid",
     )
     suspend fun tombstoneStory(uuid: String, now: Long)
