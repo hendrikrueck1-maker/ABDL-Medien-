@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -44,8 +45,12 @@ class StoriesViewModel @Inject constructor(
         repository.observeSeriesRows(),
         repository.observeFolders(),
         repository.observeFolderItems(),
-    ) { active, series, folders, items -> StoryData(active, series, folders, items) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StoryData())
+    ) { active, series, folders, items -> StoryData(active, series, folders, items, loaded = true) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), StoryData(loaded = false))
+
+    /** Alle Seiten (Quellen) mit Anzahl, für den Filter „Seite“. */
+    val sites: StateFlow<List<Pair<String, Int>>> = data.map { d -> StoryListBuilder.sites(d.active) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val folders: StateFlow<List<StoryFolderEntity>> = repository.observeFolders()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -56,9 +61,10 @@ class StoriesViewModel @Inject constructor(
     private val deleted: StateFlow<List<StoryRow>> = repository.observeDeleted()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val items: StateFlow<List<ListItem>> = combine(data, _filter, expanded) { d, f, open ->
-        if (f.trash) emptyList() else StoryListBuilder.build(d, f, open)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    /** null = Daten noch nicht geladen (dann keine Seite 1 vortäuschen). */
+    val items: StateFlow<List<ListItem>?> = combine(data, _filter, expanded) { d, f, open ->
+        if (!d.loaded) null else if (f.trash) emptyList() else StoryListBuilder.build(d, f, open)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     val trash: StateFlow<List<StoryRow>> = deleted
 
@@ -67,7 +73,7 @@ class StoriesViewModel @Inject constructor(
 
     /** Die aktuelle Seite mit 10 Einträgen. */
     val paged: StateFlow<PagedUi> = combine(items, page, ready) { list, p, ok ->
-        if (!ok) PagedUi() else StoryPaging.build(list, p)
+        if (!ok || list == null) PagedUi() else StoryPaging.build(list, p)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PagedUi())
 
     /** Zuletzt geöffnete Geschichte (wird vom Leser gesetzt). */
@@ -85,8 +91,13 @@ class StoriesViewModel @Inject constructor(
             val sort = settings.get(K_SORT)?.let { runCatching { StorySort.valueOf(it) }.getOrNull() } ?: StorySort.NEWEST
             val read = settings.get(K_READ)?.let { runCatching { ReadState.valueOf(it) }.getOrNull() } ?: ReadState.ALL
             val folder = settings.get(K_FOLDER)?.takeIf { it.isNotEmpty() }
-            _filter.value = StoryFilter(view = view, sort = sort, readState = read, folder = folder)
+            val kind = settings.get(K_KIND)?.let { runCatching { StoryKind.valueOf(it) }.getOrNull() } ?: StoryKind.ALL
+            val placement = settings.get(K_PLACEMENT)?.let { runCatching { SeriesPlacement.valueOf(it) }.getOrNull() } ?: SeriesPlacement.MIXED
+            val site = settings.get(K_SITE)?.takeIf { it != NO_SITE }
+            val query = settings.get(K_QUERY).orEmpty()
+            _filter.value = StoryFilter(view = view, sort = sort, readState = read, folder = folder, kind = kind, placement = placement, site = site, query = query)
             page.value = settings.get(K_PAGE)?.toIntOrNull() ?: 0
+            pageBeforeSearch = settings.get(K_PAGE_BEFORE)?.toIntOrNull()
             ready.value = true
         }
         viewModelScope.launch {
@@ -95,20 +106,69 @@ class StoriesViewModel @Inject constructor(
         }
     }
 
-    /** Jede Änderung von Suche, Filter, Ansicht oder Ordner beginnt wieder auf Seite 1. */
+    /** Seite vor Beginn einer Suche; nach dem Löschen der Suche geht es dorthin zurück. */
+    private var pageBeforeSearch: Int? = null
+
+    /**
+     * Änderungen an Filter, Ansicht oder Ordner beginnen auf Seite 1. Bei der Suche wird die Seite von vorher gemerkt
+     * und nach dem Löschen des Suchtextes wiederhergestellt.
+     */
     fun update(block: (StoryFilter) -> StoryFilter) {
         val old = _filter.value
         val new = block(old)
         if (new == old) return
+        val wasSearching = old.query.isNotBlank()
+        val isSearching = new.query.isNotBlank()
+        val onlyQueryChanged = new.copy(query = old.query) == old
+        val target = when {
+            !wasSearching && isSearching -> { if (pageBeforeSearch == null) pageBeforeSearch = page.value; 0 }
+            wasSearching && !isSearching && onlyQueryChanged -> (pageBeforeSearch ?: 0).also { pageBeforeSearch = null }
+            else -> { if (!isSearching) pageBeforeSearch = null; 0 }
+        }
         _filter.value = new
-        page.value = 0
+        page.value = target
         viewModelScope.launch {
             settings.set(SettingEntity(K_VIEW, new.view.name))
             settings.set(SettingEntity(K_SORT, new.sort.name))
             settings.set(SettingEntity(K_READ, new.readState.name))
             settings.set(SettingEntity(K_FOLDER, new.folder.orEmpty()))
-            settings.set(SettingEntity(K_PAGE, "0"))
+            settings.set(SettingEntity(K_KIND, new.kind.name))
+            settings.set(SettingEntity(K_PLACEMENT, new.placement.name))
+            settings.set(SettingEntity(K_SITE, new.site ?: NO_SITE))
+            settings.set(SettingEntity(K_QUERY, new.query))
+            settings.set(SettingEntity(K_PAGE, target.toString()))
+            settings.set(SettingEntity(K_PAGE_BEFORE, pageBeforeSearch?.toString().orEmpty()))
         }
+    }
+
+    /** Geschichte, die beim Zurückkommen sichtbar sein soll (zuletzt geöffnet oder gerade zusammengeführt). */
+    private var reveal: String? = null
+
+    /** Merkt sich die geöffnete Geschichte, damit die Liste beim Zurückkommen auf ihrer Seite steht. */
+    fun opened(uuid: String) { reveal = uuid }
+
+    /**
+     * Nach dem Zurückkommen: Seite mit der gemerkten Geschichte zeigen (auch wenn sie sich durch Sortierung, Lesestand
+     * oder Zusammenführen verschoben hat). Gibt den Schlüssel des Eintrags zurück, zu dem gescrollt werden soll.
+     */
+    fun revealPending(): String? {
+        val id = reveal ?: return null
+        val list = items.value ?: return null
+        reveal = null
+        val pages = StoryPaging.paginate(list)
+        val p = pages.indexOfFirst { pg -> pg.any { it.contains(id) } }
+        if (p < 0) return null
+        if (p != page.value) {
+            page.value = p
+            viewModelScope.launch { settings.set(SettingEntity(K_PAGE, p.toString())) }
+        }
+        return pages[p].firstOrNull { it.contains(id) }?.key
+    }
+
+    private fun ListItem.contains(id: String): Boolean = when (this) {
+        is ListItem.Single -> row.uuid == id
+        is ListItem.SeriesGroup -> parts.any { it.uuid == id }
+        else -> false
     }
 
     fun setPage(value: Int) {
@@ -147,13 +207,14 @@ class StoriesViewModel @Inject constructor(
         if (ids.size < 2) return null
         val series = organizer.mergeIntoSeries(name, ids)
         _selection.value = null
+        reveal = ids.first()
         return series
     }
 
     fun delete(row: StoryRow) = viewModelScope.launch { repository.delete(row.uuid) }
 
     /** Alle Geschichten, die die Liste mit Suche und Filter gerade zeigt (über alle Seiten, Serien mit allen Teilen). */
-    fun visibleStoryUuids(): List<String> = items.value.flatMap { i ->
+    fun visibleStoryUuids(): List<String> = items.value.orEmpty().flatMap { i ->
         when (i) {
             is ListItem.Single -> listOf(i.row.uuid)
             is ListItem.SeriesGroup -> i.parts.map { it.uuid }
@@ -212,5 +273,11 @@ class StoriesViewModel @Inject constructor(
         const val K_FOLDER = "stories_folder"
         const val K_PAGE = "stories_page"
         const val K_LAST_OPEN = "stories_last_open"
+        const val K_KIND = "stories_kind"
+        const val K_PLACEMENT = "stories_placement"
+        const val K_SITE = "stories_site"
+        const val K_QUERY = "stories_query"
+        const val K_PAGE_BEFORE = "stories_page_before_search"
+        const val NO_SITE = "__all__"
     }
 }

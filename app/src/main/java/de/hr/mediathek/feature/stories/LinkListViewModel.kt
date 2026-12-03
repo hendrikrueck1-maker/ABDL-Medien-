@@ -8,16 +8,11 @@ import de.hr.mediathek.data.db.JobEntity
 import de.hr.mediathek.data.db.StoryCategory
 import de.hr.mediathek.data.story.web.LinkImportState
 import de.hr.mediathek.data.story.web.LinkImportStore
-import de.hr.mediathek.data.story.web.WebFetchException
-import de.hr.mediathek.data.story.web.WebStories
-import de.hr.mediathek.data.story.web.WebStoryFetcher
-import de.hr.mediathek.data.story.web.blogger.BlogProblem
-import de.hr.mediathek.data.story.web.blogger.BlogResult
-import de.hr.mediathek.data.story.web.blogger.BloggerCollector
-import de.hr.mediathek.data.story.web.blogger.CollectProgress
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
+import de.hr.mediathek.data.story.web.CollectState
+import de.hr.mediathek.data.story.web.LinkCollector
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
@@ -29,23 +24,15 @@ import javax.inject.Inject
 data class LinkListUi(
     /** Gesammelte bzw. eingefügte Links (noch nicht gestartet). */
     val links: List<String> = emptyList(),
-    /** Eingabefeld zum Einfügen weiterer Links. */
+    /** Adressen zum Sammeln, eine pro Zeile (Übersichten oder einzelne Geschichten). */
     val input: String = "",
     val category: StoryCategory = StoryCategory.MIXED,
     val skipShort: Boolean = true,
+    /** Schon importierte Geschichten gar nicht erst in die Liste übernehmen. */
+    val onlyNew: Boolean = true,
+    /** Auch endgültig gelöschte Geschichten nicht wieder holen. */
+    val skipPurged: Boolean = true,
     val message: String? = null,
-    /** Übersichtsseite eines Forum-Bereichs, aus der die Links gesammelt werden. */
-    val collectUrl: String = "",
-    val collecting: Boolean = false,
-    val collectPages: Int = 0,
-    val collectLinks: Int = 0,
-    val collectMessage: String? = null,
-    /** Blogger-Sammler: eine Blog-Adresse pro Zeile. */
-    val blogInput: String = "",
-    val blogCollecting: Boolean = false,
-    val blogProgress: String? = null,
-    /** Zusammenfassung je Blog nach dem Lauf. */
-    val blogSummary: List<String> = emptyList(),
 )
 
 /**
@@ -54,8 +41,8 @@ data class LinkListUi(
  */
 @HiltViewModel
 class LinkListViewModel @Inject constructor(
-    private val fetcher: WebStoryFetcher,
     private val store: LinkImportStore,
+    private val collector: LinkCollector,
     private val scheduler: de.hr.mediathek.core.jobs.JobScheduler,
 ) : ViewModel() {
     private val _state = MutableStateFlow(LinkListUi(links = store.draft(), category = store.state.value.category, skipShort = store.state.value.minChars > 0))
@@ -64,131 +51,44 @@ class LinkListViewModel @Inject constructor(
     /** Fortschritt des Hintergrundauftrags (auch nach Neustart der App). */
     val progress: StateFlow<LinkImportState> = store.state
 
+    /** Fortschritt des Sammelns (läuft auch weiter, wenn die Seite verlassen wird). */
+    val collect: StateFlow<CollectState> = collector.state
+
     /** Aktiver Auftrag (eingereiht, läuft oder pausiert); null = keiner. */
     val job: StateFlow<JobEntity?> = scheduler.observeLinkImportJob().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    private var collectJob: Job? = null
+    init {
+        // Nach dem Sammeln die Liste neu lesen (der Sammler schreibt direkt in den Entwurf).
+        viewModelScope.launch {
+            collector.state.map { it.running to it.results.size }.distinctUntilChanged().collect { _state.update { it.copy(links = store.draft()) } }
+        }
+    }
 
     fun setInput(value: String) = _state.update { it.copy(input = value, message = null) }
     fun setCategory(c: StoryCategory) = _state.update { it.copy(category = c) }
     fun setSkipShort(v: Boolean) = _state.update { it.copy(skipShort = v) }
-    fun setCollectUrl(value: String) = _state.update { it.copy(collectUrl = value, collectMessage = null) }
+    fun setOnlyNew(v: Boolean) = _state.update { it.copy(onlyNew = v) }
+    fun setSkipPurged(v: Boolean) = _state.update { it.copy(skipPurged = v) }
 
-    /** Links aus dem Eingabefeld zur Liste hinzufügen (Doppelte fallen weg). */
-    fun addInput() {
-        val found = WebStories.extractLinks(_state.value.input)
-        if (found.isEmpty()) {
-            _state.update { it.copy(message = "Keine Links gefunden. Pro Zeile einen Link einfügen.") }
+    /** Alle Zeilen sammeln: Übersichten werden durchgelesen, einzelne Geschichten-Links direkt übernommen. */
+    fun collectAll() {
+        val ui = _state.value
+        if (ui.input.isBlank()) {
+            _state.update { it.copy(message = "Bitte mindestens eine Adresse eintragen.") }
             return
         }
-        setLinks((_state.value.links + found).distinct())
-        _state.update { it.copy(input = "", message = "${found.size} Links übernommen.") }
+        collector.start(ui.input, LinkCollector.Options(onlyNew = ui.onlyNew, skipPurged = ui.skipPurged))
+        _state.update { it.copy(message = null) }
     }
+
+    fun cancelCollect() = collector.cancel()
+    fun clearCollectResult() = collector.clearResult()
 
     fun clearLinks() = setLinks(emptyList())
 
     private fun setLinks(links: List<String>) {
         _state.update { it.copy(links = links) }
         AppScope.launch { store.saveDraft(links) }
-    }
-
-    /** Liest alle Seiten eines Forum-Bereichs und trägt die Themen-Links in die Liste ein. */
-    fun collect() {
-        if (collectJob?.isActive == true) return
-        val url = _state.value.collectUrl.trim()
-        if (url.isEmpty()) {
-            _state.update { it.copy(collectMessage = "Bitte den Link der Übersichtsseite einfügen.") }
-            return
-        }
-        collectJob = viewModelScope.launch {
-            _state.update { it.copy(collecting = true, collectPages = 0, collectLinks = 0, collectMessage = null) }
-            try {
-                val links = fetcher.collectThreadLinks(url) { pages, count -> _state.update { it.copy(collectPages = pages, collectLinks = count) } }
-                setLinks((_state.value.links + links).distinct())
-                _state.update { it.copy(collectMessage = "${links.size} Links aus ${it.collectPages} Seiten gesammelt. Sie stehen jetzt in der Liste.") }
-            } catch (e: CancellationException) {
-                _state.update { it.copy(collectMessage = "Abgebrochen.") }
-                throw e
-            } catch (e: WebFetchException) {
-                _state.update { it.copy(collectMessage = e.message) }
-            } catch (e: Exception) {
-                _state.update { it.copy(collectMessage = "Das hat nicht geklappt: ${e.message ?: e.javaClass.simpleName}") }
-            } finally {
-                _state.update { it.copy(collecting = false) }
-            }
-        }
-    }
-
-    fun cancelCollect() {
-        collectJob?.cancel()
-    }
-
-    private var blogJob: Job? = null
-
-    fun setBlogInput(value: String) = _state.update { it.copy(blogInput = value, blogSummary = emptyList()) }
-
-    /**
-     * Sammelt die Beitragslinks mehrerer Blogger-Blogs. Läuft über AppScope, damit „Zurück“ den Lauf nicht abbricht;
-     * am Ende werden die Links an die Liste angehängt (auch wenn die Seite inzwischen geschlossen wurde).
-     */
-    fun collectBlogs() {
-        if (blogJob?.isActive == true) return
-        val inputs = _state.value.blogInput.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (inputs.isEmpty()) {
-            _state.update { it.copy(blogSummary = listOf("Bitte mindestens eine Blog-Adresse eintragen.")) }
-            return
-        }
-        _state.update { it.copy(blogCollecting = true, blogProgress = "Starte …", blogSummary = emptyList()) }
-        blogJob = AppScope.launch {
-            try {
-                val collector = BloggerCollector(fetch = { fetcher.get(it) }, sleep = { kotlinx.coroutines.delay(it) })
-                val result = collector.collect(inputs) { p -> _state.update { it.copy(blogProgress = progressText(p)) } }
-                // Neu lesen: Die Liste kann sich während des Laufs geändert haben.
-                val merged = (store.draft() + result.links).distinct()
-                store.saveDraft(merged)
-                val added = merged.size
-                _state.update {
-                    it.copy(
-                        links = merged,
-                        blogSummary = result.blogs.map(::summaryLine) + "Gesamt: ${result.links.size} Links gesammelt, $added in der Liste.",
-                    )
-                }
-            } catch (e: CancellationException) {
-                _state.update { it.copy(blogSummary = listOf("Abgebrochen.")) }
-                throw e
-            } catch (e: Exception) {
-                _state.update { it.copy(blogSummary = listOf("Das hat nicht geklappt: ${e.message ?: e.javaClass.simpleName}")) }
-            } finally {
-                _state.update { it.copy(blogCollecting = false, blogProgress = null) }
-            }
-        }
-    }
-
-    fun cancelBlogs() {
-        blogJob?.cancel()
-    }
-
-    private fun progressText(p: CollectProgress): String {
-        val host = p.blogLabel.removePrefix("https://").removePrefix("http://")
-        val wait = p.waitingMs?.let { ms -> if (ms >= 60_000) "Blog bremst – warte ${ms / 60_000} min" else "Blog bremst – warte ${ms / 1000} s" }
-        val count = if (p.total != null) "${p.found} von ${p.total}" else "${p.found} gefunden"
-        return "Blog ${p.blogIndex} von ${p.blogCount} · $host · $count" + (wait?.let { "\n$it" } ?: "")
-    }
-
-    private fun summaryLine(b: BlogResult): String {
-        val name = (b.origin ?: b.input).removePrefix("https://").removePrefix("http://") + (b.label?.let { " · $it" } ?: "")
-        val n = b.posts.size
-        val text = when (b.problem) {
-            null -> "$n Links gesammelt" + if (b.viaHtml) " (Feed abgeschaltet – über die Seiten gesammelt)" else ""
-            BlogProblem.INVALID_ADDRESS -> "Keine Webadresse"
-            BlogProblem.NOT_BLOGGER -> "Kein Blogger-Blog – bitte den Forum-Sammler nehmen"
-            BlogProblem.PRIVATE -> "Blog nur für eingeladene Leser – geht ohne Anmeldung nicht"
-            BlogProblem.NOT_FOUND -> "Blog nicht gefunden (gelöscht?)"
-            BlogProblem.TOO_MANY_REQUESTS -> "Blog bremst – $n Links gesammelt, später erneut versuchen"
-            BlogProblem.NETWORK -> "Keine Verbindung – $n Links gesammelt"
-        }
-        val prefix = if (b.problem == null) "✓" else "✗"
-        return "$prefix ${if (b.origin == null) b.input else name}: $text"
     }
 
     /** Neue Liste starten (Hintergrundauftrag). */

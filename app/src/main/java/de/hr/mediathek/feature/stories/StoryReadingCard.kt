@@ -167,13 +167,19 @@ internal fun ReadingCard(
         val series by viewModel.series.collectAsStateWithLifecycle()
 
         val listState = rememberLazyListState(story.readingParagraph, story.readingOffset)
-        LaunchedEffect(listState) {
-            snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+        // Textmenge bis zum Ende jedes Absatzes: Der Fortschritt richtet sich nach gelesenem Text, nicht nach der Zahl der Absätze
+        // (sonst bleibt eine Geschichte aus einem einzigen langen Absatz bei 0 % stehen).
+        val prefix = remember(state.paragraphs) { ReadingProgress.prefix(state.paragraphs) }
+        val readFraction by remember(prefix) { derivedStateOf { ReadingProgress.fraction(listState, prefix) } }
+        LaunchedEffect(listState, prefix) {
+            snapshotFlow { Triple(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, readFraction) }
                 .debounce(800)
-                .collect { (i, o) -> viewModel.saveProgress(i, o) }
+                .collect { (i, o, f) -> if (f != null) viewModel.saveProgress(i, o, f) }
         }
-        DisposableEffect(listState) {
-            onDispose { viewModel.saveProgress(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) }
+        DisposableEffect(listState, prefix) {
+            onDispose {
+                ReadingProgress.fraction(listState, prefix)?.let { viewModel.saveProgress(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, it) }
+            }
         }
         val dragged by listState.interactionSource.collectIsDraggedAsState()
         LaunchedEffect(dragged) { if (dragged) autoScroll = false }
@@ -192,13 +198,11 @@ internal fun ReadingCard(
                 }
             }
         }
-        val readFraction by remember(state.paragraphs.size) {
-            derivedStateOf { if (state.paragraphs.size <= 1) 0f else listState.firstVisibleItemIndex.toFloat() / (state.paragraphs.size - 1) }
-        }
         val currentChapter by remember(chapters) {
             derivedStateOf { chapters.indexOfLast { it.paragraphIndex <= listState.firstVisibleItemIndex }.coerceAtLeast(0) }
         }
-        val percent = (readFraction.coerceIn(0f, 1f) * 100).toInt()
+        val shownFraction = (readFraction ?: story.readProgress).coerceIn(0f, 1f)
+        val percent = (shownFraction * 100).toInt()
         val family: FontFamily = when (settings.font) {
             ReaderFont.SANS -> MaterialTheme.typography.bodyLarge.fontFamily ?: FontFamily.SansSerif
             ReaderFont.SERIF -> LiterataFamily
@@ -273,15 +277,6 @@ internal fun ReadingCard(
 
         // Serie, Angaben und Bewertung
         series?.let { sr ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { onOpenStory(sr.parts[sr.index - 1].uuid) }, enabled = sr.index > 0) { Text("◀", color = fg) }
-                Text(
-                    "${sr.name} · Teil ${sr.index + 1} von ${sr.parts.size}",
-                    color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                    modifier = Modifier.weight(1f).clickable { showParts = true }.padding(8.dp),
-                )
-                TextButton(onClick = { onOpenStory(sr.parts[sr.index + 1].uuid) }, enabled = sr.index < sr.parts.lastIndex) { Text("▶", color = fg) }
-            }
             if (showParts) {
                 AlertDialog(
                     onDismissRequest = { showParts = false },
@@ -322,25 +317,6 @@ internal fun ReadingCard(
             if (info.isNotEmpty()) Text(info, color = fg.copy(alpha = 0.8f), style = MaterialTheme.typography.bodySmall, maxLines = 1)
         }
 
-        // Kapitelzeile
-        if (chapters.size >= 2) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = {
-                    val inside = listState.firstVisibleItemIndex > chapters[currentChapter].paragraphIndex
-                    val target = if (inside) currentChapter else (currentChapter - 1).coerceAtLeast(0)
-                    scope.launch { listState.animateScrollToItem(chapters[target].paragraphIndex) }
-                }) { Text("◀", color = fg) }
-                Text(
-                    chapters[currentChapter].title, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).clickable { showChapters = true },
-                )
-                TextButton(
-                    onClick = { scope.launch { listState.animateScrollToItem(chapters[(currentChapter + 1).coerceAtMost(chapters.size - 1)].paragraphIndex) } },
-                    enabled = currentChapter < chapters.size - 1,
-                ) { Text("▶", color = fg) }
-            }
-        }
-
         // Text
         LazyColumn(
             state = listState,
@@ -360,10 +336,48 @@ internal fun ReadingCard(
                     Text(p, color = fg, fontFamily = family, fontSize = settings.fontSize.sp, lineHeight = (settings.fontSize * settings.lineSpacing).sp)
                 }
             }
+            // Am Textende direkt zum nächsten Teil der Serie.
+            series?.takeIf { it.index < it.parts.lastIndex }?.let { sr ->
+                item(key = "next-part") {
+                    Row(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 8.dp), horizontalArrangement = Arrangement.Start) {
+                        androidx.compose.material3.Button(onClick = { onOpenStory(sr.parts[sr.index + 1].uuid) }) {
+                            Text("▶ Weiter mit Teil ${sr.index + 2}: ${partTitle(sr.parts[sr.index + 1].title, sr.name).ifEmpty { sr.parts[sr.index + 1].title }}", maxLines = 2)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unten (linke Hand): Kapitel im Text und Teile der Serie, Pfeile links, Titel dahinter.
+        if (chapters.size >= 2) {
+            BottomNavRow(
+                fg = fg,
+                label = "Kapitel ${currentChapter + 1}/${chapters.size} · ${chapters[currentChapter].title}",
+                prevEnabled = currentChapter > 0 || listState.firstVisibleItemIndex > chapters[0].paragraphIndex,
+                nextEnabled = currentChapter < chapters.size - 1,
+                onPrev = {
+                    val inside = listState.firstVisibleItemIndex > chapters[currentChapter].paragraphIndex
+                    val target = if (inside) currentChapter else (currentChapter - 1).coerceAtLeast(0)
+                    scope.launch { listState.animateScrollToItem(chapters[target].paragraphIndex) }
+                },
+                onNext = { scope.launch { listState.animateScrollToItem(chapters[(currentChapter + 1).coerceAtMost(chapters.size - 1)].paragraphIndex) } },
+                onLabel = { showChapters = true },
+            )
+        }
+        series?.let { sr ->
+            BottomNavRow(
+                fg = fg,
+                label = "📚 ${sr.name} · Teil ${sr.index + 1} von ${sr.parts.size}",
+                prevEnabled = sr.index > 0,
+                nextEnabled = sr.index < sr.parts.lastIndex,
+                onPrev = { onOpenStory(sr.parts[sr.index - 1].uuid) },
+                onNext = { onOpenStory(sr.parts[sr.index + 1].uuid) },
+                onLabel = { showParts = true },
+            )
         }
         // Fortschritt
         LinearProgressIndicator(
-            progress = { readFraction.coerceIn(0f, 1f) },
+            progress = { shownFraction },
             color = page.accent, trackColor = fg.copy(alpha = 0.15f),
             modifier = Modifier.fillMaxWidth().height(6.dp),
         )
@@ -439,6 +453,60 @@ internal fun ReadingCard(
 
 @Composable
 private fun LocalContentColorFallback(): Color = LocalAppColors.current.onCardVariant
+
+/** Navigationszeile unten: ◀ ▶ links (linke Hand), Bezeichnung dahinter; Antippen der Bezeichnung öffnet die Liste. */
+@Composable
+private fun BottomNavRow(
+    fg: Color,
+    label: String,
+    prevEnabled: Boolean,
+    nextEnabled: Boolean,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onLabel: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = onPrev, enabled = prevEnabled) { Text("◀", color = fg.copy(alpha = if (prevEnabled) 1f else 0.3f), style = MaterialTheme.typography.titleMedium) }
+        TextButton(onClick = onNext, enabled = nextEnabled) { Text("▶", color = fg.copy(alpha = if (nextEnabled) 1f else 0.3f), style = MaterialTheme.typography.titleMedium) }
+        Text(
+            label, color = fg, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).clickable(onClick = onLabel).defaultMinSize(minHeight = 44.dp).padding(horizontal = 6.dp, vertical = 12.dp),
+        )
+    }
+}
+
+/** Lesefortschritt nach Textmenge: Anteil des Textes bis zum unteren Rand des sichtbaren Bereichs. */
+internal object ReadingProgress {
+    /** prefix[i] = Zeichen vor Absatz i; prefix[n] = alle Zeichen. */
+    fun prefix(paragraphs: List<String>): IntArray {
+        val p = IntArray(paragraphs.size + 1)
+        for (i in paragraphs.indices) p[i + 1] = p[i] + paragraphs[i].length.coerceAtLeast(1)
+        return p
+    }
+
+    /** null, solange die Liste noch nicht gezeichnet ist (dann nichts speichern). */
+    fun fraction(state: androidx.compose.foundation.lazy.LazyListState, prefix: IntArray): Float? {
+        val count = prefix.size - 1
+        if (count <= 0) return null
+        val info = state.layoutInfo
+        val visible = info.visibleItemsInfo.filter { it.index < count }
+        if (visible.isEmpty()) return if (info.visibleItemsInfo.isEmpty()) null else 1f
+        // Ende erreicht (oder alles passt auf den Bildschirm): ganz gelesen.
+        if (!state.canScrollForward) return 1f
+        val last = visible.last()
+        val seen = if (last.size <= 0) 1f else ((info.viewportEndOffset - last.offset).toFloat() / last.size).coerceIn(0f, 1f)
+        return fractionAt(prefix, last.index, seen)
+    }
+
+    /** Anteil, wenn Absatz [index] zu [seen] (0..1) gelesen ist. */
+    fun fractionAt(prefix: IntArray, index: Int, seen: Float): Float {
+        val count = prefix.size - 1
+        if (count <= 0) return 0f
+        val i = index.coerceIn(0, count - 1)
+        val len = prefix[i + 1] - prefix[i]
+        return ((prefix[i] + len * seen.coerceIn(0f, 1f)) / prefix[count]).coerceIn(0f, 1f)
+    }
+}
 
 internal fun statusLabel(status: String): String = when (status) {
     "draft" -> "Entwurf"

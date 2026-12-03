@@ -2,6 +2,8 @@ package de.hr.mediathek.data.story.web
 
 import de.hr.mediathek.data.story.web.blogger.BloggerPage
 import org.jsoup.nodes.Document
+import de.hr.mediathek.data.story.web.sites.Ao3
+import de.hr.mediathek.data.story.web.sites.DeviantArt
 import org.jsoup.nodes.Element
 import org.jsoup.nodes.Node
 import org.jsoup.nodes.TextNode
@@ -12,6 +14,8 @@ import org.jsoup.nodes.TextNode
  */
 object PageParser {
     fun parse(doc: Document): WebPage {
+        if (Ao3.isAo3Page(doc)) Ao3.work(doc)?.let { return it }
+        if (DeviantArt.isDeviantArtPage(doc)) DeviantArt.work(doc)?.let { return it }
         val forum = parseForum(doc)
         if (forum.posts.isNotEmpty()) return forum
         parseBlogger(doc)?.let { return it }

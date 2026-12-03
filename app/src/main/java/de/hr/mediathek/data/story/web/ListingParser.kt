@@ -34,6 +34,7 @@ object ListingParser {
 
     /** [pageNumber]: Nummer der gerade gelesenen Seite; hilft, die nächste Seite in der Seitenleiste zu finden. */
     fun parse(doc: Document, pageNumber: Int): Listing {
+        if (de.hr.mediathek.data.story.web.sites.Ao3.matches(doc.location())) return de.hr.mediathek.data.story.web.sites.Ao3.listing(doc)
         var anchors = doc.select("a[id^=thread_title_]")
         if (anchors.isEmpty()) {
             anchors = doc.select("a[href*=showthread.php]").filter { a ->

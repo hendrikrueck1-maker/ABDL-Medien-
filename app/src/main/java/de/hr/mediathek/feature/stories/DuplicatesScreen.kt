@@ -59,24 +59,45 @@ fun DuplicatesScreen(onBack: () -> Unit, onOpen: (String) -> Unit, viewModel: Du
         }
         if (s.groups.isNotEmpty()) {
             Text(
-                "${s.groups.size} Gruppen. Wähle je Gruppe die Fassung, die bleiben soll; die anderen kommen in den Papierkorb (30 Tage wiederherstellbar). Bewertung, Favorit, Serie und Ordner werden übernommen.",
+                "${s.groups.size} Gruppen. Wähle je Gruppe die Fassung, die bleiben soll; die anderen kommen in den Papierkorb (30 Tage wiederherstellbar). " +
+                    "Bewertung, Favorit, Serie und Ordner werden übernommen. 📚 zeigt, was schon in einer Serie einsortiert ist.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val count = { k: DupKind? -> if (k == null) s.groups.size else s.groups.count { it.kind == k } }
+                for ((k, label) in listOf(null to "Alle", DupKind.IDENTICAL to "Identisch", DupKind.SIMILAR to "Ähnlich", DupKind.CONTAINED to "Sammelfassung + Kapitel")) {
+                    FilterChip(selected = s.kindFilter == k, onClick = { viewModel.setKindFilter(k) }, label = { Text("$label (${count(k)})") })
+                }
+            }
         }
+        val shown = s.kindFilter?.let { k -> s.groups.filter { it.kind == k } } ?: s.groups
         LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(s.groups, key = { g -> g.members.joinToString { it.uuid } }) { g ->
+            items(shown, key = { g -> g.kind.name + g.members.joinToString { it.uuid } }) { g ->
                 Card(colors = glassCardColors(MaterialTheme.colorScheme.surfaceContainer), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            if (g.kind == DupKind.IDENTICAL) "Identischer Text (${g.members.size}×)"
-                            else "Sehr ähnlich, ca. ${(g.similarity * 100).toInt()} % (${g.members.size}×)",
+                            when (g.kind) {
+                                DupKind.IDENTICAL -> "Identischer Text (${g.members.size}×)"
+                                DupKind.SIMILAR -> "Sehr ähnlich, ca. ${(g.similarity * 100).toInt()} % (${g.members.size}×)"
+                                DupKind.CONTAINED -> "Sammelfassung enthält ${g.members.size - 1} einzelne " + if (g.members.size == 2) "Geschichte" else "Geschichten"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
                         for (m in g.members) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().clickable { viewModel.setKeep(g, m.uuid) }) {
-                                RadioButton(selected = g.keep == m.uuid, onClick = { viewModel.setKeep(g, m.uuid) })
-                                Column(Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth().then(if (g.kind != DupKind.CONTAINED) Modifier.clickable { viewModel.setKeep(g, m.uuid) } else Modifier),
+                            ) {
+                                if (g.kind != DupKind.CONTAINED) RadioButton(selected = g.keep == m.uuid, onClick = { viewModel.setKeep(g, m.uuid) })
+                                Column(Modifier.weight(1f).padding(start = if (g.kind == DupKind.CONTAINED && m.uuid != g.container) 16.dp else 0.dp)) {
+                                    if (g.kind == DupKind.CONTAINED) {
+                                        Text(
+                                            if (m.uuid == g.container) "Sammelfassung" else "steckt in der Sammelfassung",
+                                            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary,
+                                        )
+                                    }
+                                    g.series[m.uuid]?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary) }
                                     Text(m.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2)
                                     Text(
                                         listOfNotNull(
@@ -86,7 +107,7 @@ fun DuplicatesScreen(onBack: () -> Unit, onOpen: (String) -> Unit, viewModel: Du
                                             m.wordCount.takeIf { it > 0 }?.let(::formatWords),
                                             if (m.rating > 0) "★".repeat(m.rating) else null,
                                             if (m.favorite) "♥" else null,
-                                            if (m.seriesUuid != null) "in Serie" else null,
+                                            if (m.seriesUuid != null && g.series[m.uuid] == null) "in Serie" else null,
                                             DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(m.createdAt)),
                                         ).joinToString(" · "),
                                         style = MaterialTheme.typography.bodySmall,
@@ -96,8 +117,17 @@ fun DuplicatesScreen(onBack: () -> Unit, onOpen: (String) -> Unit, viewModel: Du
                                 TextButton(onClick = { onOpen(m.uuid) }) { Text("Lesen") }
                             }
                         }
+                        if (g.kind == DupKind.CONTAINED) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                                val chaptersSorted = g.members.drop(1).any { it.seriesUuid != null }
+                                if (chaptersSorted) Button(onClick = { viewModel.dropContainer(g) }) { Text("Sammelfassung löschen") }
+                                else OutlinedButton(onClick = { viewModel.dropContainer(g) }) { Text("Sammelfassung löschen") }
+                                if (chaptersSorted) OutlinedButton(onClick = { viewModel.dropChapters(g) }) { Text("Kapitel löschen") }
+                                else Button(onClick = { viewModel.dropChapters(g) }) { Text("Kapitel löschen") }
+                            }
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                            Button(onClick = { viewModel.merge(g) }) { Text("Zusammenführen") }
+                            if (g.kind != DupKind.CONTAINED) Button(onClick = { viewModel.merge(g) }) { Text("Zusammenführen") }
                             OutlinedButton(onClick = { viewModel.openCompare(g) }) { Text("Vergleichen") }
                             TextButton(onClick = { viewModel.ignore(g) }) { Text("Kein Duplikat") }
                         }

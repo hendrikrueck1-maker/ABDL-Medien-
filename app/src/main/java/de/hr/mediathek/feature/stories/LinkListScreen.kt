@@ -35,6 +35,12 @@ import de.hr.mediathek.data.db.JobStatus
 import de.hr.mediathek.data.db.StoryCategory
 import de.hr.mediathek.data.story.web.LinkImportState
 import de.hr.mediathek.data.story.web.LinkImportStore
+import de.hr.mediathek.data.story.web.CollectState
+import de.hr.mediathek.data.story.web.SourceKind
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 
 private const val MAX_FAILED_SHOWN = 100
 private const val PREVIEW_LINKS = 20
@@ -45,6 +51,7 @@ fun LinkListScreen(onBack: () -> Unit, viewModel: LinkListViewModel = hiltViewMo
     val state by viewModel.state.collectAsStateWithLifecycle()
     val progress by viewModel.progress.collectAsStateWithLifecycle()
     val job by viewModel.job.collectAsStateWithLifecycle()
+    val collect by viewModel.collect.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     val c = LocalAppColors.current
     val active = job != null
@@ -107,91 +114,91 @@ fun LinkListScreen(onBack: () -> Unit, viewModel: LinkListViewModel = hiltViewMo
             OutlinedButton(onClick = viewModel::reset, modifier = Modifier.fillMaxWidth()) { Text("Ergebnis schließen, neue Liste") }
         }
 
-        if (!active && !showResult) InputPart(state, viewModel)
+        if (!active && !showResult) InputPart(state, collect, viewModel)
     }
 }
 
 @Composable
-private fun InputPart(state: LinkListUi, viewModel: LinkListViewModel) {
+private fun InputPart(state: LinkListUi, collect: CollectState, viewModel: LinkListViewModel) {
     val c = LocalAppColors.current
-    Text(
-        "Füge die Links ein oder sammle sie aus einem Forum-Bereich. Die App holt sie im Hintergrund nacheinander (etwa eine Sekunde pro Seite) " +
-            "und speichert Titel, Datum und Text. Links, die schon in der App sind, werden übersprungen.",
-        style = MaterialTheme.typography.bodySmall,
-        color = c.onCardVariant,
-    )
+    var help by remember { mutableStateOf(false) }
     Card(colors = glassCardColors(MaterialTheme.colorScheme.surfaceContainer), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Links automatisch sammeln", style = MaterialTheme.typography.titleSmall)
+            Text("1. Adressen eintragen und sammeln", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Link der Übersichtsseite einfügen: Forum-Bereich (Liste aller Themen) oder WordPress-Seite mit Beitragskarten und Seitenzahlen (z. B. windelgeschichten.org oder eine Kategorie). " +
-                    "Die App liest alle Seiten durch, beginnt dabei immer bei Seite 1 und trägt alle Beitrags-Links in die Liste ein. Bei „zu viele Anfragen“ wartet sie automatisch.",
+                "Ein Feld für alle Seiten: eine Adresse pro Zeile. Die App erkennt selbst, ob es eine Übersicht ist (dann liest sie alle Seiten " +
+                    "durch) oder eine einzelne Geschichte (die kommt direkt in die Liste).",
                 style = MaterialTheme.typography.bodySmall,
                 color = c.onCardVariant,
             )
-            OutlinedTextField(
-                value = state.collectUrl,
-                onValueChange = viewModel::setCollectUrl,
-                label = { Text("Link der Übersichtsseite") },
-                singleLine = true,
-                enabled = !state.collecting,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (state.collecting) {
-                Text("Seite ${state.collectPages} gelesen · ${state.collectLinks} Links gefunden")
-                OutlinedButton(onClick = viewModel::cancelCollect) { Text("Abbrechen") }
-            } else {
-                Button(onClick = viewModel::collect, enabled = state.collectUrl.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Links sammeln") }
-            }
-            state.collectMessage?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-        }
-    }
-    Card(colors = glassCardColors(MaterialTheme.colorScheme.surfaceContainer), modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Blogs sammeln (Blogger)", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Für Blogs auf Blogger (blogspot.com oder eigene Adresse), mehrere auf einmal, ohne Anmeldung. " +
-                    "Startseite, Beitragslink oder Label-Seite (nur dieses Label) sind möglich. Die ältesten Beiträge stehen danach zuerst in der Liste.",
-                style = MaterialTheme.typography.bodySmall,
-                color = c.onCardVariant,
-            )
-            OutlinedTextField(
-                value = state.blogInput,
-                onValueChange = viewModel::setBlogInput,
-                label = { Text("Eine Blog-Adresse pro Zeile") },
-                minLines = 3,
-                maxLines = 6,
-                enabled = !state.blogCollecting,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            if (state.blogCollecting) {
-                Text(state.blogProgress.orEmpty(), style = MaterialTheme.typography.bodySmall)
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
-                    OutlinedButton(onClick = viewModel::cancelBlogs) { Text("Abbrechen") }
+            TextButton(onClick = { help = !help }) { Text(if (help) "▾ Welche Seiten gehen?" else "▸ Welche Seiten gehen?") }
+            if (help) {
+                for ((name, how) in SUPPORTED) {
+                    Text("• $name", style = MaterialTheme.typography.labelLarge)
+                    Text(how, style = MaterialTheme.typography.bodySmall, color = c.onCardVariant, modifier = Modifier.padding(start = 12.dp))
                 }
-            } else {
+            }
+            OutlinedTextField(
+                value = state.input,
+                onValueChange = viewModel::setInput,
+                label = { Text("Adressen – eine pro Zeile") },
+                minLines = 3,
+                maxLines = 8,
+                enabled = !collect.running,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Switch(checked = state.onlyNew, onCheckedChange = viewModel::setOnlyNew, enabled = !collect.running)
+                Text("Nur neue Geschichten: schon importierte (auch im Papierkorb) gar nicht erst übernehmen", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+            }
+            if (state.onlyNew) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Switch(checked = state.skipPurged, onCheckedChange = viewModel::setSkipPurged, enabled = !collect.running)
+                    Text("Endgültig gelöschte auch nicht wieder holen", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                }
+            }
+            if (collect.running) {
+                Text(
+                    "Adresse ${collect.line} von ${collect.lines} · ${collect.current.removePrefix("https://").removePrefix("http://")}",
+                    style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    (if (collect.pages > 0) "Seite ${collect.pages} gelesen · " else "") + "${collect.found} Links gefunden",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                collect.waiting?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.gold) }
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 // Links ausgerichtet wegen der Bedienung mit der linken Hand.
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
-                    Button(onClick = viewModel::collectBlogs, enabled = state.blogInput.isNotBlank()) { Text("Sammeln") }
+                    OutlinedButton(onClick = viewModel::cancelCollect) { Text("Abbrechen") }
+                }
+            } else {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start)) {
+                    Button(onClick = viewModel::collectAll, enabled = state.input.isNotBlank()) { Text("Sammeln") }
+                    if (collect.results.isNotEmpty() || collect.summary != null) TextButton(onClick = viewModel::clearCollectResult) { Text("Ergebnis ausblenden") }
                 }
             }
-            for (line in state.blogSummary) Text(line, style = MaterialTheme.typography.bodySmall)
+            for (r in collect.results) {
+                val name = r.site + if (r.kind != SourceKind.UNKNOWN && r.kind != SourceKind.STORY) " · ${r.kind.label}" else ""
+                val text = when {
+                    r.problem != null && r.found == 0 -> "✗ $name: ${r.problem}"
+                    r.kind == SourceKind.STORY -> if (r.added > 0) "✓ $name: Geschichte übernommen" else "• $name: schon in der App oder in der Liste"
+                    else -> "✓ $name: ${r.found} gefunden, ${r.added} neu" + (if (r.known > 0) ", ${r.known} schon in der App" else "") +
+                        (r.problem?.let { " – $it" } ?: "")
+                }
+                Text(text, style = MaterialTheme.typography.bodySmall, color = if (r.problem != null && r.found == 0) c.warnung else Color.Unspecified)
+            }
+            collect.summary?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.gold) }
+            state.message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.gold) }
         }
     }
-    OutlinedTextField(
-        value = state.input,
-        onValueChange = viewModel::setInput,
-        label = { Text("Links einfügen (pro Zeile einer)") },
-        minLines = 3,
-        maxLines = 6,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    OutlinedButton(onClick = viewModel::addInput, enabled = state.input.isNotBlank()) { Text("Zur Liste hinzufügen") }
-    state.message?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = c.gold) }
 
     Card(colors = glassCardColors(MaterialTheme.colorScheme.surfaceContainer), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(if (state.links.size == 1) "1 Link in der Liste" else "${state.links.size} Links in der Liste", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "2. " + if (state.links.size == 1) "1 Link in der Liste" else "${state.links.size} Links in der Liste",
+                style = MaterialTheme.typography.titleSmall,
+            )
             for (l in state.links.take(PREVIEW_LINKS)) {
                 Text(l, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, color = c.onCardVariant)
             }
@@ -213,10 +220,23 @@ private fun InputPart(state: LinkListUi, viewModel: LinkListViewModel) {
             modifier = Modifier.weight(1f),
         )
     }
-    Button(onClick = viewModel::start, enabled = state.links.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
-        Text(if (state.links.size == 1) "1 Link im Hintergrund importieren" else "${state.links.size} Links im Hintergrund importieren")
+    Button(onClick = viewModel::start, enabled = state.links.isNotEmpty() && !collect.running, modifier = Modifier.fillMaxWidth()) {
+        Text("3. " + if (state.links.size == 1) "1 Link im Hintergrund importieren" else "${state.links.size} Links im Hintergrund importieren")
     }
 }
+
+/** Hilfe: unterstützte Seiten und was man einträgt. */
+private val SUPPORTED = listOf(
+    "Foren (vBulletin, z. B. wb-community.com)" to "Übersicht eines Forum-Bereichs (Liste der Themen) oder ein einzelnes Thema.",
+    "WordPress-Seiten (z. B. windelgeschichten.org)" to "Startseite, Kategorie oder Schlagwort mit Beitragskarten – oder ein einzelner Beitrag.",
+    "Blogger (blogspot.com oder eigene Adresse)" to "Startseite, Label-Seite (nur dieses Label) oder ein einzelner Beitrag.",
+    "Archive of Our Own (archiveofourown.org)" to "Werke eines Autors, Serie, Schlagwort, Suche, Sammlung oder Lesezeichen – oder ein einzelnes Werk (alle Kapitel). " +
+        "Werke nur für angemeldete Nutzer: vorher unter „Von Webseite holen“ bei AO3 anmelden.",
+    "Wattpad (wattpad.com)" to "Profil (/user/name), Leseliste (/list/…) oder eine Geschichte bzw. ein Teil (holt alle Teile).",
+    "DeviantArt (Literatur)" to "Profil, Galerie, Galerie-Ordner oder Favoriten – nur Literatur wird übernommen – oder ein einzelnes Werk. " +
+        "Werke für Erwachsene: vorher unter „Von Webseite holen“ bei DeviantArt anmelden.",
+    "Andere Seiten" to "Einfach probieren: Die App erkennt Übersichten mit Beitragslinks und einzelne Artikel.",
+)
 
 @Composable
 private fun Counts(s: LinkImportState) {

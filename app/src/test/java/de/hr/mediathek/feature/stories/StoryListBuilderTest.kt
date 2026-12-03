@@ -43,6 +43,53 @@ class StoryListBuilderTest {
         assertEquals(listOf("story:a"), inside.map { it.key })
     }
 
+    @Test fun searchHitInSeriesShowsSeriesAndPart() {
+        val items = StoryListBuilder.build(data, StoryFilter(query = "Teil B"), emptySet())
+        val single = items.single() as ListItem.Single
+        assertEquals("📚 Meine Serie · Teil 2 von 2", single.seriesInfo)
+        val loose = StoryListBuilder.build(data, StoryFilter(query = "Alpha"), emptySet()).single() as ListItem.Single
+        assertEquals(null, loose.seriesInfo)
+    }
+
+    @Test fun kindFilterSeparatesSeriesAndSingles() {
+        val series = StoryListBuilder.build(data, StoryFilter(kind = StoryKind.SERIES), emptySet())
+        assertEquals(listOf("series:s1"), series.map { it.key })
+        val singles = StoryListBuilder.build(data, StoryFilter(kind = StoryKind.SINGLE, sort = StorySort.TITLE), emptySet())
+        assertEquals(listOf("story:a", "story:d"), singles.map { it.key })
+    }
+
+    @Test fun titleDescendingAndSeriesFirst() {
+        assertEquals(listOf("story:d", "series:s1", "story:a"), StoryListBuilder.build(data, StoryFilter(sort = StorySort.TITLE_DESC), emptySet()).map { it.key })
+        assertEquals(
+            listOf("series:s1", "story:a", "story:d"),
+            StoryListBuilder.build(data, StoryFilter(sort = StorySort.TITLE, placement = SeriesPlacement.SERIES_FIRST), emptySet()).map { it.key },
+        )
+    }
+
+    @Test fun sitesViewAndFilter() {
+        val rows = listOf(
+            row("a", "A").copy(sourceUrl = "https://www.forum.example/showthread.php?t=1"),
+            row("b", "B").copy(sourceText = "blog.example"),
+            row("c", "C"),
+        )
+        val d = StoryData(active = rows)
+        assertEquals("forum.example", StorySites.key(rows[0]))
+        assertEquals("blog.example", StorySites.key(rows[1]))
+        assertEquals(StorySites.OWN, StorySites.key(rows[2]))
+        val view = StoryListBuilder.build(d, StoryFilter(view = StoryView.SITES), setOf("site:forum.example"))
+        assertEquals(listOf("site:blog.example", "site:forum.example", "story:a", "site:"), view.map { it.key })
+        assertEquals(listOf("story:b"), StoryListBuilder.build(d, StoryFilter(site = "blog.example"), emptySet()).map { it.key })
+    }
+
+    @Test fun readingProgressFollowsTextAmount() {
+        val prefix = ReadingProgress.prefix(listOf("a".repeat(100), "b".repeat(300)))
+        assertEquals(0.125f, ReadingProgress.fractionAt(prefix, 0, 0.5f), 0.001f)
+        assertEquals(0.625f, ReadingProgress.fractionAt(prefix, 1, 0.5f), 0.001f)
+        assertEquals(1f, ReadingProgress.fractionAt(prefix, 5, 1f), 0.001f)
+        // Ein einziger langer Absatz: früher immer 0 %
+        assertEquals(0.5f, ReadingProgress.fractionAt(ReadingProgress.prefix(listOf("x".repeat(1000))), 0, 0.5f), 0.001f)
+    }
+
     @Test fun readStateFilterAndResume() {
         val rows = listOf(row("x", "X", read = 0.4f, last = 5), row("y", "Y", read = 1f, last = 9), row("z", "Z"))
         val f = StoryFilter(readState = ReadState.STARTED)

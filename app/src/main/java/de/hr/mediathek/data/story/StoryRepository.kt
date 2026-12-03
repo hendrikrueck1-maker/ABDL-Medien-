@@ -76,9 +76,10 @@ class StoryRepository @Inject constructor(private val dao: StoryDao) {
     suspend fun setPartsMissing(uuid: String, flag: Boolean) = dao.setPartsMissing(uuid, flag, nowMillis())
     suspend fun setCategory(uuid: String, category: de.hr.mediathek.data.db.StoryCategory) = dao.setCategory(uuid, category, nowMillis())
 
-    suspend fun saveReading(uuid: String, paragraph: Int, offset: Int, paragraphCount: Int) {
-        val progress = if (paragraphCount <= 1) 0f else (paragraph.toFloat() / (paragraphCount - 1)).coerceIn(0f, 1f)
-        if (paragraph == 0 && offset == 0) {
+    /** [fraction] = gelesener Anteil (0..1) aus dem Leser, nach Textmenge bis zum unteren Bildschirmrand. */
+    suspend fun saveReading(uuid: String, paragraph: Int, offset: Int, fraction: Float) {
+        val progress = fraction.coerceIn(0f, 1f)
+        if (paragraph == 0 && offset == 0 && progress < 0.97f) {
             dao.setReading(uuid, 0, 0)
             return
         }

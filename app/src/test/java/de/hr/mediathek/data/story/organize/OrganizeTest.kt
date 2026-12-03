@@ -32,6 +32,54 @@ class OrganizeTest {
 
     @Test fun shortTextHasNoSignature() = assertNull(DuplicateDetector.signature("zu kurz"))
 
+    private fun text(prefix: String, n: Int) = (1..n).joinToString(" ") { "$prefix$it" }
+
+    @Test fun chaptersInsideCompilationAreFound() {
+        val ch1 = text("eins", 600)
+        val ch2 = text("zwei", 600)
+        val ch3 = text("drei", 600)
+        val all = "$ch1\n\nKapitel zwei\n\n$ch2\n\nKapitel drei\n\n$ch3"
+        val sigs = mapOf(
+            "gesamt" to DuplicateDetector.signature(all)!!,
+            "k1" to DuplicateDetector.signature(ch1)!!,
+            "k2" to DuplicateDetector.signature(ch2)!!,
+            "k3" to DuplicateDetector.signature(ch3)!!,
+        )
+        val g = DuplicateDetector.group(sigs.keys.map { DupInput(it, it) }, sigs)
+        assertEquals(1, g.size)
+        assertEquals(DupKind.CONTAINED, g[0].kind)
+        assertEquals("gesamt", g[0].container)
+        assertEquals(setOf("gesamt", "k1", "k2", "k3"), g[0].members.toSet())
+    }
+
+    @Test fun noChainsAcrossDifferentTexts() {
+        // a und c haben nichts gemeinsam; b teilt je die Hälfte mit a und c: keine Gruppe a-b-c.
+        val a = text("x", 400) + " " + text("y", 400)
+        val b = text("y", 400) + " " + text("z", 400)
+        val c = text("z", 400) + " " + text("w", 400)
+        val sigs = mapOf("a" to DuplicateDetector.signature(a)!!, "b" to DuplicateDetector.signature(b)!!, "c" to DuplicateDetector.signature(c)!!)
+        val g = DuplicateDetector.group(sigs.keys.map { DupInput(it, it) }, sigs)
+        assertTrue(g.none { it.members.containsAll(listOf("a", "c")) })
+    }
+
+    @Test fun sharedBoilerplateIsNoDuplicate() {
+        // 30 verschiedene Geschichten mit gleichem langem Vorspann: kein Treffer.
+        val intro = text("vorspann", 120)
+        val sigs = (1..30).associate { i -> "s$i" to DuplicateDetector.signature(intro + " " + text("g${i}w", 300))!! }
+        val g = DuplicateDetector.group(sigs.keys.map { DupInput(it, it) }, sigs)
+        assertTrue(g.toString(), g.isEmpty())
+    }
+
+    @Test fun moderatelyEditedTextIsStillSimilar() {
+        // Jedes 25. Wort geändert (4 %): früher oft übersehen.
+        val words = (1..800).map { "w$it" }
+        val edited = words.mapIndexed { i, w -> if (i % 25 == 0) "neu$i" else w }.joinToString(" ")
+        val sigs = mapOf("a" to DuplicateDetector.signature(words.joinToString(" "))!!, "b" to DuplicateDetector.signature(edited)!!)
+        val g = DuplicateDetector.group(listOf(DupInput("a", "1"), DupInput("b", "2")), sigs)
+        assertEquals(1, g.size)
+        assertEquals(DupKind.SIMILAR, g[0].kind)
+    }
+
     @Test fun diffMarksChanges() {
         val d = TextDiff.diff(listOf("A", "B", "C"), listOf("A", "X", "C", "D"))
         assertEquals(listOf(DiffKind.SAME, DiffKind.ONLY_LEFT, DiffKind.ONLY_RIGHT, DiffKind.SAME, DiffKind.ONLY_RIGHT), d.map { it.kind })

@@ -7,6 +7,8 @@ import kotlinx.coroutines.withContext
 import de.hr.mediathek.data.story.web.blogger.HttpResult
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import de.hr.mediathek.data.story.web.sites.Ao3
+import de.hr.mediathek.data.story.web.sites.Wattpad
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -26,8 +28,23 @@ class WebStoryFetcher @Inject constructor(
 ) {
 
     suspend fun load(rawUrl: String, onPage: (Int) -> Unit = {}): WebThread = withContext(Dispatchers.IO) {
+        val norm = normalize(rawUrl)
+        if (Wattpad.isStory(norm)) return@withContext loadWattpad(norm, onPage)
+        Ao3.workId(norm)?.let { id ->
+            // AO3: immer das ganze Werk auf einer Seite; gespeichert wird der einheitliche Werk-Link.
+            val page = PageParser.parse(download(Ao3.fullWorkUrl(id)))
+            onPage(1)
+            if (page.posts.isEmpty()) {
+                throw WebFetchException(
+                    if (page.loginRequired) "Dieses Werk ist nur für angemeldete Nutzer. Bitte unter „Von Webseite holen“ bei AO3 anmelden."
+                    else "Im Werk wurde kein Text erkannt.",
+                    loginNeeded = page.loginRequired,
+                )
+            }
+            return@withContext ThreadBuilder.build(Ao3.workUrl(id), listOf(page))
+        }
         // Forenlinks auf Seite 3 o. Ä. immer ab Seite 1 laden, damit der erste Verfasser stimmt.
-        val start = ThreadBuilder.forumFirstPage(normalize(rawUrl))
+        val start = ThreadBuilder.forumFirstPage(norm)
         val pages = ArrayList<WebPage>()
         val seen = HashSet<String>()
         var next: String? = start
@@ -92,6 +109,69 @@ class WebStoryFetcher @Inject constructor(
         found.values.toList()
     }
 
+    /** Wattpad: Geschichte samt aller Teile über die Schnittstelle der Seite (die HTML-Seiten brauchen JavaScript). */
+    private suspend fun loadWattpad(url: String, onPage: (Int) -> Unit): WebThread {
+        val storyId = Wattpad.storyId(url)
+            ?: Wattpad.partId(url)?.let { Wattpad.groupIdOf(text(Wattpad.partApi(it))) }
+            ?: throw WebFetchException("Wattpad-Link nicht erkannt.")
+        val story = Wattpad.parseStory(text(Wattpad.storyApi(storyId)))
+        val texts = LinkedHashMap<String, String>()
+        story.parts.forEachIndexed { i, part ->
+            coroutineContext.ensureActive()
+            if (i > 0) delay(PAGE_DELAY_MS)
+            texts[part.id] = Wattpad.partText(text(Wattpad.partTextApi(part.id)))
+            onPage(i + 1)
+        }
+        val page = Wattpad.page(story, texts)
+        if (page.posts.isEmpty()) {
+            throw WebFetchException("Bei Wattpad wurde kein Text gefunden (vielleicht nur für angemeldete Leser).", loginNeeded = true)
+        }
+        return ThreadBuilder.build(Wattpad.storyUrl(storyId), listOf(page))
+    }
+
+    /** Text bzw. JSON einer Adresse; wartet bei 429 wie [downloadPatient]. */
+    suspend fun text(url: String): String {
+        var waits = listOf(30_000L, 120_000L, 300_000L)
+        while (true) {
+            val r = get(url)
+            when {
+                r.code in 200..299 && r.body != null -> return r.body
+                r.code == 429 && waits.isNotEmpty() -> { delay(waits.first()); waits = waits.drop(1) }
+                r.code == 429 -> throw WebFetchException("Die Seite bremst zu viele Anfragen (429). Später erneut versuchen.")
+                r.code == 401 || r.code == 403 -> throw WebFetchException("Die Seite verweigert den Zugriff (${r.code}). Vermutlich ist eine Anmeldung nötig.", loginNeeded = true)
+                r.code == 404 -> throw WebFetchException("Seite nicht gefunden (404).")
+                r.code == 0 -> throw WebFetchException("Keine Verbindung.")
+                else -> throw WebFetchException("Die Seite antwortet mit Fehler ${r.code}.")
+            }
+        }
+    }
+
+    /** Wie [collectThreadLinks], aber für Seiten mit eigenem Leser (z. B. AO3-Übersichten, DeviantArt-Feed). */
+    suspend fun collectPaged(
+        firstUrl: String,
+        parse: (body: String, url: String) -> ListingParser.Listing,
+        onProgress: (Int, Int) -> Unit = { _, _ -> },
+    ): List<String> = withContext(Dispatchers.IO) {
+        var next: String? = firstUrl
+        val found = LinkedHashSet<String>()
+        val seen = HashSet<String>()
+        var pages = 0
+        while (next != null && pages < MAX_LISTING_PAGES && seen.add(next)) {
+            coroutineContext.ensureActive()
+            val listing = parse(text(next), next)
+            pages++
+            found += listing.links
+            onProgress(pages, found.size)
+            // Seiten ohne passende Einträge (z. B. nur Bilder) gehören dazu; das Ende ist erreicht, wenn es keine nächste Seite gibt.
+            next = listing.nextUrl
+            if (next != null) delay(PAGE_DELAY_MS)
+        }
+        found.toList()
+    }
+
+    /** Eine Seite als Dokument laden (für die Erkennung, was ein Link ist). */
+    suspend fun document(url: String): Document = withContext(Dispatchers.IO) { downloadPatient(normalize(url)) }
+
     /**
      * Roher Abruf für den Blogger-Sammler: gleicher User-Agent und Cookies, Weiterleitungen werden verfolgt.
      * Statuscodes werden durchgereicht (429 behandelt der Sammler); code 0 = Netzwerkfehler.
@@ -108,7 +188,9 @@ class WebStoryFetcher @Inject constructor(
             conn.connectTimeout = 15_000
             conn.readTimeout = 30_000
             conn.setRequestProperty("User-Agent", userAgent())
-            conn.setRequestProperty("Accept", "application/atom+xml,text/html;q=0.9,*/*;q=0.5")
+            runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }?.let { conn.setRequestProperty("Cookie", it) }
+            conn.setRequestProperty("Accept", "application/json,application/atom+xml,application/rss+xml,text/html;q=0.9,*/*;q=0.5")
             conn.setRequestProperty("Accept-Language", "de-DE,de;q=0.9,en;q=0.6")
             val code = conn.responseCode
             val finalUrl = conn.url.toString()
