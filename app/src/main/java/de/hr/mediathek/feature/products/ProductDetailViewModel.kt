@@ -14,17 +14,22 @@ import de.hr.mediathek.data.db.ProductPhotoEntity
 import de.hr.mediathek.data.product.BrandNormalizer
 import de.hr.mediathek.data.product.CriterionCatalog
 import de.hr.mediathek.data.product.CriterionInput
+import de.hr.mediathek.data.product.PhotoSlots
 import de.hr.mediathek.data.product.PriceParser
 import de.hr.mediathek.data.product.ProductPhotoStore
 import de.hr.mediathek.data.product.ProductRepository
 import de.hr.mediathek.data.product.Stars
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 
@@ -166,6 +171,27 @@ class ProductDetailViewModel @Inject constructor(
             val name = "${kind.name.lowercase()}-$rowIndex-${UUID.randomUUID().toString().take(8)}.jpg"
             val path = photoStore.saveFrom(uuid, name, source)
             if (path != null) repository.addPhoto(uuid, kind, rowIndex, path)
+        }
+    }
+
+    /**
+     * Speichert eine Aufnahme der In-App-Kamera. Die Zeile (Trocken/Nass-Paar) wird erst hier aus dem
+     * aktuellen Datenbankstand bestimmt. Läuft im ViewModel weiter, auch wenn die Kamera schon zu ist.
+     * Die Temp-Datei wird nur nach Erfolg gelöscht, damit „Nochmal speichern“ möglich bleibt.
+     */
+    fun saveCameraPhoto(kind: PhotoKind, file: File, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = try {
+                val row = PhotoSlots.rowFor(kind, repository.photos(uuid))
+                val name = "${kind.name.lowercase()}-$row-${UUID.randomUUID().toString().take(8)}.jpg"
+                val path = photoStore.saveFile(uuid, name, file)
+                if (path != null) repository.addPhoto(uuid, kind, row, path)
+                path != null
+            } catch (e: Exception) {
+                false
+            }
+            if (ok) withContext(NonCancellable + Dispatchers.IO) { file.delete() }
+            onDone(ok)
         }
     }
 

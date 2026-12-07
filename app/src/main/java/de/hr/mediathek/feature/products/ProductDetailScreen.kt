@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ import de.hr.mediathek.data.db.PhotoKind
 import de.hr.mediathek.data.db.ProductPhotoEntity
 import de.hr.mediathek.data.product.CriterionCatalog
 import de.hr.mediathek.data.product.CriterionInput
+import de.hr.mediathek.data.product.PhotoSlots
 
 @Composable
 fun ProductDetailScreen(onBack: () -> Unit, viewModel: ProductDetailViewModel = hiltViewModel()) {
@@ -177,6 +179,7 @@ fun ProductDetailScreen(onBack: () -> Unit, viewModel: ProductDetailViewModel = 
 private fun PhotoSection(viewModel: ProductDetailViewModel, photos: List<ProductPhotoEntity>) {
     var pendingKind by remember { mutableStateOf<Pair<PhotoKind, Int>?>(null) }
     var viewing by remember { mutableStateOf<ProductPhotoEntity?>(null) }
+    var cameraKind by remember { mutableStateOf<PhotoKind?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val p = pendingKind
         if (uri != null && p != null) viewModel.addPhoto(p.first, p.second, uri)
@@ -184,12 +187,18 @@ private fun PhotoSection(viewModel: ProductDetailViewModel, photos: List<Product
     }
     Card(colors = glassCardColors(MaterialTheme.colorScheme.surfaceContainer), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Fotos", style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = {
+                    cameraKind = if (photos.none { it.kind == PhotoKind.PACKAGE }) PhotoKind.PACKAGE else PhotoKind.DETAIL
+                }) { Text("📷 Kamera") }
+                Text("Fotos", style = MaterialTheme.typography.titleMedium)
+            }
             for ((kind, label) in listOf(PhotoKind.PACKAGE to "Verpackung", PhotoKind.DETAIL to "Produktfotos")) {
                 Text(label, style = MaterialTheme.typography.labelLarge)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { cameraKind = kind }) { Text("📷") }
+                    OutlinedButton(onClick = { pendingKind = kind to 0; picker.launch(arrayOf("image/*")) }) { Text("🖼 +") }
                     for (p in photos.filter { it.kind == kind }) PhotoThumb(viewModel, p) { viewing = p }
-                    OutlinedButton(onClick = { pendingKind = kind to 0; picker.launch(arrayOf("image/*")) }) { Text("+") }
                 }
             }
             Text("Tragefotos (trocken | nass)", style = MaterialTheme.typography.labelLarge)
@@ -203,11 +212,22 @@ private fun PhotoSection(viewModel: ProductDetailViewModel, photos: List<Product
                 }
             }
             val next = (rows.maxOrNull() ?: -1) + 1
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { pendingKind = PhotoKind.WORN_DRY to next; picker.launch(arrayOf("image/*")) }) { Text("+ trocken") }
-                OutlinedButton(onClick = { pendingKind = PhotoKind.WORN_WET to (rows.maxOrNull() ?: 0); picker.launch(arrayOf("image/*")) }) { Text("+ nass") }
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    cameraKind = PhotoSlots.preferredWornKind(photos)
+                }) { Text("📷 Paar") }
+                OutlinedButton(onClick = { pendingKind = PhotoKind.WORN_DRY to next; picker.launch(arrayOf("image/*")) }) { Text("🖼 trocken") }
+                OutlinedButton(onClick = { pendingKind = PhotoKind.WORN_WET to (rows.maxOrNull() ?: 0); picker.launch(arrayOf("image/*")) }) { Text("🖼 nass") }
             }
         }
+    }
+    cameraKind?.let { start ->
+        ProductCameraDialog(
+            initialKind = start,
+            photos = photos,
+            onSave = viewModel::saveCameraPhoto,
+            onClose = { cameraKind = null },
+        )
     }
     viewing?.let { photo ->
         val bmp by produceState<ImageBitmap?>(null, photo.filePath) { value = viewModel.loadPhoto(photo.filePath, 1600)?.asImageBitmap() }
