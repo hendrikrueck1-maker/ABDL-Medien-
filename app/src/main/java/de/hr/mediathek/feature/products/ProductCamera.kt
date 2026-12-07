@@ -5,25 +5,34 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.ColorDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.net.Uri
 import android.provider.Settings
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.CameraState
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
 import androidx.camera.core.TorchState
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.CameraController
-import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
+import androidx.camera.view.RotationProvider
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -50,11 +59,21 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FlashAuto
+import androidx.compose.material.icons.filled.FlashOff
+import androidx.compose.material.icons.filled.FlashOn
+import androidx.compose.material.icons.filled.FlashlightOff
+import androidx.compose.material.icons.filled.FlashlightOn
+import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -62,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,20 +97,25 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import de.hr.mediathek.data.db.PhotoKind
@@ -104,6 +129,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -116,6 +142,12 @@ private data class LensOption(
     val detail: String,
     val order: Int,
 )
+
+/** Hält die aktuell gebundenen CameraX-Objekte für Gesten und Auslöser (außerhalb von Compose-State). */
+private class CameraHolder {
+    var camera: Camera? = null
+    var capture: ImageCapture? = null
+}
 
 /**
  * Vollbild-Kamera für Produktfotos. Bleibt nach jedem Foto offen (Serienaufnahme):
@@ -134,6 +166,20 @@ fun ProductCameraDialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        // Dialogfenster exakt bildschirmgroß machen: sonst wird es unter die Statusleiste geschoben,
+        // behält aber die volle Höhe – der Auslöser rutscht dann unten aus dem Bild.
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            window?.let { w ->
+                WindowCompat.setDecorFitsSystemWindows(w, false)
+                w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                w.attributes = w.attributes.apply {
+                    fitInsetsTypes = 0
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+                w.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+            }
+        }
         Box(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.safeDrawing)) {
             CameraPermissionGate(onClose) {
                 ProductCamera(initialKind, photos, onSave, onClose)
@@ -181,6 +227,11 @@ private fun CameraPermissionGate(onClose: () -> Unit, content: @Composable () ->
     }
 }
 
+private val RailBg = Color(0xE614111F)
+private val Accent = Color(0xFFF7C6D9)
+private val AccentDark = Color(0xFF3B2A4A)
+private val Muted = Color(0xFFCFC6E0)
+
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun ProductCamera(
@@ -193,27 +244,19 @@ private fun ProductCamera(
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val tempDir = remember { File(context.cacheDir, "kamera").apply { mkdirs() } }
+    val holder = remember { CameraHolder() }
 
-    val controller = remember {
-        LifecycleCameraController(context).apply {
-            setEnabledUseCases(CameraController.IMAGE_CAPTURE)
-            imageCaptureMode = ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-            isPinchToZoomEnabled = true
-            isTapToFocusEnabled = true
-        }
-    }
-    DisposableEffect(lifecycleOwner) {
-        controller.bindToLifecycle(lifecycleOwner)
-        onDispose { controller.unbind() }
-    }
-
+    var provider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
     var kind by remember { mutableStateOf(initialKind) }
     var lenses by remember { mutableStateOf<List<LensOption>>(emptyList()) }
     var lensId by remember { mutableStateOf<String?>(null) }
+    var bindKey by remember { mutableIntStateOf(0) }
+    var pendingZoom by remember { mutableStateOf<Float?>(null) }
     var lensMenu by remember { mutableStateOf(false) }
     var zoom by remember { mutableStateOf<ZoomState?>(null) }
     var torchOn by remember { mutableStateOf(false) }
-    var hasFlash by remember { mutableStateOf(false) }
     var flashMode by remember { mutableIntStateOf(ImageCapture.FLASH_MODE_OFF) }
     var capturing by remember { mutableStateOf(false) }
     var review by remember { mutableStateOf<File?>(null) }
@@ -229,32 +272,92 @@ private fun ProductCamera(
             val limit = System.currentTimeMillis() - 60 * 60 * 1000L
             tempDir.listFiles()?.filter { it.lastModified() < limit }?.forEach { it.delete() }
         }
-        lenses = loadLenses(context)
+        provider = cameraProvider(context)
+        lenses = provider?.let { loadLenses(context, it) }.orEmpty()
         if (lensId == null) lensId = lenses.firstOrNull()?.id
+        if (lenses.isEmpty()) message = "Keine Kamera gefunden."
     }
-    LaunchedEffect(lensId, lenses) {
+
+    // Binden (und Neu-Binden): bei Kamerawechsel und wenn ein Objektivwechsel erzwungen werden muss.
+    LaunchedEffect(provider, previewView, lensId, bindKey) {
+        val p = provider ?: return@LaunchedEffect
+        val pv = previewView ?: return@LaunchedEffect
         val lens = lenses.firstOrNull { it.id == lensId } ?: return@LaunchedEffect
         try {
-            controller.cameraSelector = lens.selector
-            controller.imageCaptureFlashMode = flashMode
+            p.unbindAll()
+            val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+            val capture = ImageCapture.Builder()
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                .setFlashMode(flashMode)
+                .build()
+            capture.targetRotation = pv.display?.rotation ?: capture.targetRotation
+            val cam = p.bindToLifecycle(lifecycleOwner, lens.selector, preview, capture)
+            holder.camera = cam
+            holder.capture = capture
+            camera = cam
+            // Rückfall, falls das Gerät beim Neu-Binden nicht sichtbar schließt/öffnet
+            val pz = pendingZoom
+            if (pz != null) {
+                delay(1200)
+                if (pendingZoom == pz) {
+                    cam.cameraControl.setZoomRatio(pz)
+                    pendingZoom = null
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
+            holder.camera = null
+            holder.capture = null
+            camera = null
             message = "Diese Kamera lässt sich gerade nicht öffnen."
         }
-        torchOn = false
-        // Blitz-Info steht erst nach dem Binden bereit
-        delay(400)
-        hasFlash = controller.cameraInfo?.hasFlashUnit() == true
     }
-    DisposableEffect(controller, lifecycleOwner) {
-        val zoomObs = Observer<ZoomState> { zoom = it }
-        val torchObs = Observer<Int> { torchOn = it == TorchState.ON }
-        controller.zoomState.observe(lifecycleOwner, zoomObs)
-        controller.torchState.observe(lifecycleOwner, torchObs)
-        onDispose {
-            controller.zoomState.removeObserver(zoomObs)
-            controller.torchState.removeObserver(torchObs)
+
+    // Zoom-, Licht- und Kamerazustand beobachten; ausstehenden Zoom setzen, sobald die Kamera neu offen ist.
+    DisposableEffect(camera, lifecycleOwner) {
+        val cam = camera
+        if (cam == null) {
+            onDispose { }
+        } else {
+            var reopened = false
+            val zoomObs = Observer<ZoomState> { zoom = it }
+            val torchObs = Observer<Int> { torchOn = it == TorchState.ON }
+            val stateObs = Observer<CameraState> { st ->
+                if (st.type != CameraState.Type.OPEN) {
+                    reopened = true
+                } else if (reopened) {
+                    pendingZoom?.let { z ->
+                        scope.launch {
+                            delay(150)
+                            cam.cameraControl.setZoomRatio(z)
+                            pendingZoom = null
+                        }
+                    }
+                }
+            }
+            cam.cameraInfo.zoomState.observe(lifecycleOwner, zoomObs)
+            cam.cameraInfo.torchState.observe(lifecycleOwner, torchObs)
+            cam.cameraInfo.cameraState.observe(lifecycleOwner, stateObs)
+            onDispose {
+                cam.cameraInfo.zoomState.removeObserver(zoomObs)
+                cam.cameraInfo.torchState.removeObserver(torchObs)
+                cam.cameraInfo.cameraState.removeObserver(stateObs)
+            }
         }
     }
+
+    // Fotos richtig herum speichern, egal wie das Gerät gehalten wird
+    DisposableEffect(Unit) {
+        val rotation = RotationProvider(context)
+        val listener = RotationProvider.Listener { r -> holder.capture?.targetRotation = r }
+        rotation.addListener(ContextCompat.getMainExecutor(context), listener)
+        onDispose {
+            rotation.removeListener(listener)
+            provider?.unbindAll()
+        }
+    }
+
     LaunchedEffect(message) {
         if (message != null) {
             delay(3500)
@@ -263,15 +366,35 @@ private fun ProductCamera(
     }
     LaunchedEffect(review) { runCatching { focus.requestFocus() } }
 
+    /**
+     * Zoomstufe wählen. Viele Geräte schalten bei < 1× aufs Ultraweitwinkel, aber beim Zurückzoomen
+     * nicht wieder aufs Hauptobjektiv (es wird nur digital vergrößert). Darum wird beim Verlassen
+     * von < 1× und beim Herauszoomen die Kamera neu gestartet: sie beginnt dann sicher beim
+     * Hauptobjektiv und wechselt beim Hineinzoomen selbst auf das Tele.
+     */
+    fun selectZoom(target: Float) {
+        val cam = camera ?: return
+        val current = zoom?.zoomRatio ?: 1f
+        val leaveUltraWide = current < 0.95f && target >= 0.95f
+        val zoomOut = target >= 0.95f && target < current - 0.05f
+        if (leaveUltraWide || zoomOut) {
+            pendingZoom = target
+            bindKey++
+        } else {
+            cam.cameraControl.setZoomRatio(target)
+        }
+    }
+
     fun capture() {
-        if (capturing || review != null || saving) return
+        val cap = holder.capture
+        if (capturing || review != null || saving || cap == null) return
         capturing = true
         val file = File(tempDir, "aufnahme-${System.currentTimeMillis()}.jpg")
         scope.launch {
             flash.snapTo(0.8f)
             flash.animateTo(0f, tween(250))
         }
-        controller.takePicture(
+        cap.takePicture(
             ImageCapture.OutputFileOptions.Builder(file).build(),
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
@@ -335,146 +458,185 @@ private fun ProductCamera(
                 }
             },
     ) {
-        // ── Bedienleiste links ─────────────────────────────────────────────
+        // ── Bedienleiste links (kompakt, Auslöser immer sichtbar unten) ──────
         Column(
-            Modifier.width(132.dp).fillMaxHeight().background(Color(0xCC14111F)).padding(8.dp),
+            Modifier.width(128.dp).fillMaxHeight().background(RailBg).padding(horizontal = 8.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            TextButton(onClick = ::close, enabled = !saving) { Text("✕ Fertig", color = Color.White) }
-            if (savedCount > 0) Text("$savedCount gespeichert", color = Color(0xFFB8F2D8), style = MaterialTheme.typography.labelSmall)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                RailIcon(Icons.Filled.Close, "Kamera schließen", enabled = !saving, onClick = ::close)
+                Spacer(Modifier.weight(1f))
+                if (savedCount > 0) Text("$savedCount ✓", color = Color(0xFFB8F2D8), style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
             Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (review == null) {
                     RailLabel("Motiv")
                     for (k in listOf(PhotoKind.PACKAGE, PhotoKind.DETAIL, PhotoKind.WORN_DRY, PhotoKind.WORN_WET)) {
-                        FilterChip(
-                            selected = kind == k, onClick = { kind = k },
-                            label = { Text(PhotoSlots.label(k), color = Color.White) },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        RailChip(PhotoSlots.label(k), selected = kind == k, modifier = Modifier.fillMaxWidth()) { kind = k }
                     }
 
-                    RailLabel("Kamera")
-                    Box {
-                        val current = lenses.firstOrNull { it.id == lensId }
-                        OutlinedButton(onClick = { lensMenu = true }, enabled = lenses.size > 1, modifier = Modifier.fillMaxWidth()) {
-                            Text(current?.label ?: "…", color = Color.White, textAlign = TextAlign.Center)
-                        }
-                        DropdownMenu(expanded = lensMenu, onDismissRequest = { lensMenu = false }) {
-                            for (l in lenses) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text((if (l.id == lensId) "● " else "") + l.label, fontWeight = FontWeight.SemiBold)
-                                            if (l.detail.isNotEmpty()) Text(l.detail, style = MaterialTheme.typography.bodySmall)
-                                        }
-                                    },
-                                    onClick = { lensMenu = false; lensId = l.id },
-                                )
+                    if (lenses.size > 1) {
+                        RailLabel("Kamera (${lenses.size})")
+                        Box {
+                            val current = lenses.firstOrNull { it.id == lensId }
+                            RailChip(current?.label ?: "…", selected = false, modifier = Modifier.fillMaxWidth(), icon = Icons.Filled.Cameraswitch) { lensMenu = true }
+                            DropdownMenu(expanded = lensMenu, onDismissRequest = { lensMenu = false }) {
+                                for (l in lenses) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text((if (l.id == lensId) "● " else "") + l.label, fontWeight = FontWeight.SemiBold)
+                                                if (l.detail.isNotEmpty()) Text(l.detail, style = MaterialTheme.typography.bodySmall)
+                                            }
+                                        },
+                                        onClick = {
+                                            lensMenu = false
+                                            if (l.id != lensId) {
+                                                pendingZoom = null
+                                                lensId = l.id
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
-                    }
-                    if (lenses.size > 1) {
-                        Text("${lenses.size} Kameras", color = Color(0xFFCFC6E0), style = MaterialTheme.typography.labelSmall)
                     }
 
                     val z = zoom
                     val steps = zoomSteps(z)
                     if (steps.size > 1 && z != null) {
-                        RailLabel("Zoom")
-                        for (s in steps) {
-                            FilterChip(
-                                selected = abs(z.zoomRatio - s) < 0.05f,
-                                onClick = { controller.setZoomRatio(s) },
-                                label = { Text(zoomText(s), color = Color.White) },
-                                modifier = Modifier.fillMaxWidth(),
-                            )
+                        val shown = pendingZoom ?: z.zoomRatio
+                        RailLabel(if (steps.none { abs(shown - it) < 0.05f }) "Zoom ${zoomText(shown)}" else "Zoom")
+                        for (pair in steps.chunked(2)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                for (s in pair) {
+                                    RailChip(zoomText(s), selected = abs(shown - s) < 0.05f, modifier = Modifier.weight(1f)) { selectZoom(s) }
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
                         }
-                        Text(zoomText(z.zoomRatio), color = Color(0xFFCFC6E0), style = MaterialTheme.typography.labelSmall)
                     }
 
-                    if (hasFlash) {
+                    if (camera?.cameraInfo?.hasFlashUnit() == true) {
                         RailLabel("Licht")
-                        OutlinedButton(onClick = {
-                            flashMode = when (flashMode) {
-                                ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
-                                ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
-                                else -> ImageCapture.FLASH_MODE_OFF
-                            }
-                            controller.imageCaptureFlashMode = flashMode
-                        }, modifier = Modifier.fillMaxWidth()) {
-                            Text(
+                        Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
+                            RailIcon(
                                 when (flashMode) {
-                                    ImageCapture.FLASH_MODE_AUTO -> "⚡ Auto"
-                                    ImageCapture.FLASH_MODE_ON -> "⚡ An"
-                                    else -> "⚡ Aus"
+                                    ImageCapture.FLASH_MODE_AUTO -> Icons.Filled.FlashAuto
+                                    ImageCapture.FLASH_MODE_ON -> Icons.Filled.FlashOn
+                                    else -> Icons.Filled.FlashOff
                                 },
-                                color = Color.White,
-                            )
-                        }
-                        OutlinedButton(onClick = { controller.enableTorch(!torchOn) }, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (torchOn) "💡 Lampe an" else "💡 Lampe aus", color = Color.White)
+                                "Blitz",
+                                selected = flashMode != ImageCapture.FLASH_MODE_OFF,
+                            ) {
+                                flashMode = when (flashMode) {
+                                    ImageCapture.FLASH_MODE_OFF -> ImageCapture.FLASH_MODE_AUTO
+                                    ImageCapture.FLASH_MODE_AUTO -> ImageCapture.FLASH_MODE_ON
+                                    else -> ImageCapture.FLASH_MODE_OFF
+                                }
+                                holder.capture?.flashMode = flashMode
+                            }
+                            RailIcon(
+                                if (torchOn) Icons.Filled.FlashlightOn else Icons.Filled.FlashlightOff,
+                                "Lampe",
+                                selected = torchOn,
+                            ) { camera?.cameraControl?.enableTorch(!torchOn) }
                         }
                     }
                 } else {
                     RailLabel("Foto prüfen")
-                    Text(PhotoSlots.targetLabel(kind, photos), color = Color.White, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = ::discard, enabled = !saving, modifier = Modifier.fillMaxWidth()) {
-                        Text("↺ Nochmal", color = Color.White)
-                    }
+                    Text(PhotoSlots.targetLabel(kind, photos), color = Color.White, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            // Auslöser bzw. Übernehmen – immer sichtbar unten links
+
+            // Auslöser bzw. Behalten/Nochmal – feste Position unten, nie wegscrollbar
+            Spacer(Modifier.height(6.dp))
             if (review == null) {
                 Box(
                     Modifier
-                        .padding(top = 8.dp)
-                        .size(76.dp)
+                        .size(72.dp)
                         .clip(CircleShape)
                         .border(4.dp, Color.White, CircleShape)
-                        .padding(8.dp)
+                        .padding(7.dp)
                         .clip(CircleShape)
-                        .background(if (capturing) Color(0xFF8C82A8) else Color(0xFFF7C6D9))
-                        .clickable(enabled = !capturing && lenses.isNotEmpty(), onClick = ::capture),
+                        .background(if (capturing) Color(0xFF8C82A8) else Accent)
+                        .clickable(enabled = !capturing && camera != null, onClick = ::capture),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (capturing) CircularProgressIndicator(Modifier.size(28.dp), color = Color.White, strokeWidth = 3.dp)
+                    if (capturing) CircularProgressIndicator(Modifier.size(26.dp), color = Color.White, strokeWidth = 3.dp)
                 }
             } else {
-                Button(onClick = ::keep, enabled = !saving, modifier = Modifier.fillMaxWidth().height(64.dp).padding(top = 8.dp)) {
-                    if (saving) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp) else Text("✓ Behalten")
+                Row(horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    RailIcon(Icons.Filled.Replay, "Nochmal", enabled = !saving, onClick = ::discard)
+                    Box(
+                        Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Accent)
+                            .clickable(enabled = !saving, onClick = ::keep),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (saving) {
+                            CircularProgressIndicator(Modifier.size(24.dp), color = AccentDark, strokeWidth = 3.dp)
+                        } else {
+                            Icon(Icons.Filled.Check, "Behalten", tint = AccentDark, modifier = Modifier.size(36.dp))
+                        }
+                    }
                 }
             }
         }
 
         // ── Sucher bzw. Vorschau der Aufnahme ─────────────────────────────
         Box(Modifier.weight(1f).fillMaxHeight()) {
-            val file = review
-            if (file == null) {
-                AndroidView(
-                    factory = { ctx ->
-                        PreviewView(ctx).apply {
-                            // TextureView: verträgt sich mit dem Dialog-Fenster
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                            scaleType = PreviewView.ScaleType.FIT_CENTER
-                            this.controller = controller
+            AndroidView(
+                factory = { ctx ->
+                    PreviewView(ctx).apply {
+                        // TextureView: verträgt sich mit dem Dialog-Fenster
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        scaleType = PreviewView.ScaleType.FIT_CENTER
+                        val scale = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                            override fun onScale(d: ScaleGestureDetector): Boolean {
+                                val cam = holder.camera ?: return true
+                                val cur = cam.cameraInfo.zoomState.value?.zoomRatio ?: 1f
+                                cam.cameraControl.setZoomRatio(cur * d.scaleFactor)
+                                return true
+                            }
+                        })
+                        val tap = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+                            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                                val cam = holder.camera ?: return false
+                                val point = meteringPointFactory.createPoint(e.x, e.y)
+                                cam.cameraControl.startFocusAndMetering(
+                                    FocusMeteringAction.Builder(point).setAutoCancelDuration(3, TimeUnit.SECONDS).build(),
+                                )
+                                return true
+                            }
+                        })
+                        setOnTouchListener { _, ev ->
+                            scale.onTouchEvent(ev)
+                            if (!scale.isInProgress) tap.onTouchEvent(ev)
+                            true
                         }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
+                        previewView = this
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            val file = review
+            if (file != null) {
                 val bmp by produceState<ImageBitmap?>(null, file) {
                     value = withContext(Dispatchers.IO) { ProductPhotoStore.decodeOriented(2048) { file.inputStream() }?.asImageBitmap() }
                 }
-                val b = bmp
-                if (b != null) {
-                    Image(b, "Aufnahme", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-                } else {
-                    CircularProgressIndicator(Modifier.align(Alignment.Center))
+                Box(Modifier.fillMaxSize().background(Color.Black)) {
+                    val b = bmp
+                    if (b != null) {
+                        Image(b, "Aufnahme", Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    } else {
+                        CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    }
                 }
             }
             if (flash.value > 0f) Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flash.value)))
@@ -511,10 +673,64 @@ private fun ProductCamera(
 private fun RailLabel(text: String) {
     Text(
         text,
-        color = Color(0xFFCFC6E0),
-        style = MaterialTheme.typography.labelMedium,
+        color = Muted,
+        style = MaterialTheme.typography.labelSmall,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
     )
+}
+
+/** Flacher, einzeiliger Schalter für die schmale Leiste (bricht auch bei großer Systemschrift nicht um). */
+@Composable
+private fun RailChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) Accent else Color.Transparent)
+            .border(1.dp, if (selected) Accent else Muted.copy(alpha = 0.6f), RoundedCornerShape(18.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (icon != null) Icon(icon, null, tint = if (selected) AccentDark else Color.White, modifier = Modifier.size(16.dp).padding(end = 2.dp))
+        Text(
+            text,
+            color = if (selected) AccentDark else Color.White,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun RailIcon(
+    icon: ImageVector,
+    description: String,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(if (selected) Accent else Color.Transparent)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, description, tint = if (selected) AccentDark else if (enabled) Color.White else Muted, modifier = Modifier.size(24.dp))
+    }
 }
 
 /** Feste Zoomstufen im Bereich der Kamera; eine Stufe unter 1× schaltet bei Mehrfach-Kameras aufs Ultraweitwinkel. */
@@ -529,7 +745,7 @@ private fun zoomSteps(z: ZoomState?): List<Float> {
 }
 
 private fun zoomText(v: Float): String =
-    if (abs(v - v.toInt()) < 0.05f) "${v.toInt()}×" else String.format(Locale.GERMANY, "%.1f×", v)
+    if (abs(v - Math.round(v)) < 0.05f) "${Math.round(v)}×" else String.format(Locale.GERMANY, "%.1f×", v)
 
 private suspend fun cameraProvider(context: Context): ProcessCameraProvider? = suspendCancellableCoroutine { cont ->
     val future = ProcessCameraProvider.getInstance(context)
@@ -538,8 +754,7 @@ private suspend fun cameraProvider(context: Context): ProcessCameraProvider? = s
 
 /** Alle Kameras, die das Gerät für Apps freigibt, mit verständlichem Namen und Brennweite. */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-private suspend fun loadLenses(context: Context): List<LensOption> {
-    val provider = cameraProvider(context) ?: return emptyList()
+private fun loadLenses(context: Context, provider: ProcessCameraProvider): List<LensOption> {
     val manager = context.getSystemService(CameraManager::class.java)
     val raw = provider.availableCameraInfos.mapNotNull { info: CameraInfo ->
         runCatching {
